@@ -7,78 +7,300 @@
 
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
-
-  <link rel="stylesheet" href="/static/style.css" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
 
   <style>
-    .auth-wrap{max-width:520px;margin:40px auto;padding:0 18px}
-    .row{display:grid;gap:12px;margin-top:16px}
-    .inp{width:100%;padding:12px 14px;border:1.5px solid var(--border-2);border-radius:16px;background:#fff;outline:none}
-    .inp:focus{border-color: rgba(16,24,40,.35);box-shadow:0 0 0 4px rgba(242,255,92,.35)}
-    .auth-actions{display:flex;gap:10px;align-items:center;margin-top:16px}
-    .auth-links{margin-top:14px;color:var(--muted);font-size:13px}
-    .auth-links a{color:var(--text);font-weight:600}
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'Inter', system-ui, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0f1215;
+      background-image:
+        radial-gradient(ellipse 80% 60% at 50% -10%, rgba(241,255,92,0.08) 0%, transparent 60%),
+        radial-gradient(ellipse 50% 40% at 80% 100%, rgba(241,255,92,0.04) 0%, transparent 50%);
+      padding: 24px;
+    }
+
+    /* ── Card ── */
+    .login-card {
+      width: 100%;
+      max-width: 440px;
+      background: #181c20;
+      border: 1px solid rgba(255,255,255,0.07);
+      border-radius: 24px;
+      overflow: hidden;
+      box-shadow:
+        0 0 0 1px rgba(241,255,92,0.04),
+        0 32px 64px rgba(0,0,0,0.5),
+        0 8px 24px rgba(0,0,0,0.3);
+    }
+
+    /* ── Logo strip ── */
+    .login-logo-strip {
+      background: #13161a;
+      border-bottom: 1px solid rgba(255,255,255,0.06);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 14px 32px 12px;
+    }
+
+    .login-logo-strip svg {
+      height: 90px;
+      width: auto;
+      display: block;
+    }
+
+    /* ── Form body ── */
+    .login-body {
+      padding: 32px 36px 36px;
+    }
+
+    .login-heading {
+      margin-bottom: 6px;
+    }
+
+    .login-heading h1 {
+      font-size: 22px;
+      font-weight: 700;
+      color: #f4faff;
+      letter-spacing: -0.3px;
+    }
+
+    .login-heading p {
+      font-size: 13.5px;
+      color: #7a8390;
+      margin-top: 6px;
+      font-weight: 400;
+      line-height: 1.5;
+    }
+
+    /* ── Alert ── */
+    .login-alert {
+      margin-top: 20px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      background: rgba(231,76,60,0.1);
+      border: 1px solid rgba(231,76,60,0.25);
+      color: #ff8080;
+    }
+
+    .login-alert.success {
+      background: rgba(39,174,96,0.1);
+      border-color: rgba(39,174,96,0.25);
+      color: #6fcf97;
+    }
+
+    .login-alert-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #e74c3c;
+      flex-shrink: 0;
+      margin-top: 4px;
+    }
+
+    .login-alert.success .login-alert-dot {
+      background: #27ae60;
+    }
+
+    /* ── Form ── */
+    .login-form {
+      margin-top: 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .field label {
+      font-size: 13px;
+      font-weight: 500;
+      color: #aab0b8;
+      letter-spacing: 0.2px;
+    }
+
+    .field input {
+      width: 100%;
+      padding: 13px 16px;
+      background: #0f1215;
+      border: 1.5px solid rgba(255,255,255,0.09);
+      border-radius: 12px;
+      color: #f4faff;
+      font-family: inherit;
+      font-size: 14.5px;
+      font-weight: 400;
+      outline: none;
+      transition: border-color 0.18s, box-shadow 0.18s;
+    }
+
+    .field input::placeholder {
+      color: #3e4550;
+    }
+
+    .field input:focus {
+      border-color: rgba(241,255,92,0.5);
+      box-shadow: 0 0 0 4px rgba(241,255,92,0.08);
+    }
+
+    /* ── Password hint ── */
+    .field-hint {
+      font-size: 12px;
+      color: #4e5660;
+      margin-top: 2px;
+    }
+
+    /* ── Submit button ── */
+    .login-btn {
+      margin-top: 8px;
+      width: 100%;
+      padding: 14px;
+      background: #f1ff5c;
+      color: #0f1215;
+      font-family: inherit;
+      font-size: 15px;
+      font-weight: 700;
+      border: none;
+      border-radius: 12px;
+      cursor: pointer;
+      letter-spacing: 0.1px;
+      transition: background 0.15s, transform 0.1s, box-shadow 0.15s;
+      box-shadow: 0 4px 16px rgba(241,255,92,0.18);
+    }
+
+    .login-btn:hover {
+      background: #e8f542;
+      box-shadow: 0 6px 24px rgba(241,255,92,0.28);
+    }
+
+    .login-btn:active {
+      transform: translateY(1px);
+      box-shadow: 0 2px 8px rgba(241,255,92,0.15);
+    }
+
+    /* ── Footer link ── */
+    .login-footer {
+      margin-top: 22px;
+      text-align: center;
+      font-size: 13px;
+      color: #4e5660;
+    }
+
+    .login-footer a {
+      color: #aab0b8;
+      font-weight: 600;
+      text-decoration: none;
+      transition: color 0.15s;
+    }
+
+    .login-footer a:hover {
+      color: #f1ff5c;
+    }
+
+    /* ── Divider ── */
+    .divider {
+      margin-top: 28px;
+      border: none;
+      border-top: 1px solid rgba(255,255,255,0.06);
+    }
+
+    /* ── Bottom tag ── */
+    .login-tag {
+      margin-top: 18px;
+      text-align: center;
+      font-size: 11.5px;
+      color: #2e343c;
+      letter-spacing: 0.3px;
+    }
+
+    /* ── Terms note ── */
+    .terms-note {
+      font-size: 12px;
+      color: #3e4550;
+      text-align: center;
+      line-height: 1.5;
+      margin-top: 16px;
+    }
   </style>
 </head>
 
 <body>
-  <div class="auth-wrap">
+  <div class="login-card">
 
-    <!-- Brand -->
-    <header class="header" style="margin-bottom:18px">
-      <div class="brand">
-        <div class="logo" aria-hidden="true"></div>
-        <div>
-          <h1>WEBXPAY Reconciliation</h1>
-          <div class="sub">
-            Create a secure account for your reconciliation workspace
-          </div>
-        </div>
-      </div>
-    </header>
+    <!-- Logo strip -->
+    <div class="login-logo-strip">
+      <svg id="Layer_1" xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 1920 1080">
+        <defs>
+          <style>.ls0{fill:#f1ff5c}.ls1{fill:#f4faff}</style>
+        </defs>
+        <path class="ls1" d="M479.2,456.81v117.25l-42.19-67.19h-40l-42.19,67.19v-117.25h-33.11v166.37h31.83c3.86,0,7.47-1.91,9.64-5.09l53.33-78.09,54.3,78.17c2.18,3.14,5.77,5.02,9.59,5.02h31.89v-166.37h-33.11Z"/>
+        <path class="ls1" d="M566.43,590.08v-33.53h116.82v-33.11h-116.82v-33.53h131.26v-27.27c0-3.23-2.61-5.84-5.84-5.84h-158.53v166.37h158.53c3.23,0,5.84-2.61,5.84-5.84v-27.27h-131.26Z"/>
+        <path class="ls1" d="M877.47,526.01v-45.91c0-12.86-10.38-23.29-23.28-23.29h-142.49v166.38h142.49c2.42,0,4.75-.37,6.94-1.07,1.45-.47,2.84-1.07,4.15-1.73,7.26-3.96,12.19-11.68,12.19-20.53v-45.91c0-7.73-6.24-13.97-13.97-13.97,7.73,0,13.97-6.24,13.97-13.97ZM844.47,590.08h-99.74v-33.53h99.74v33.53ZM844.47,523.45h-99.74v-33.53h99.74v33.53Z"/>
+        <path class="ls1" d="M1084.68,456.82v166.37h33.85v-66.63h100.58c18,0,32.6-14.59,32.6-32.6v-34.55c0-18-14.59-32.6-32.6-32.6h-134.43ZM1217.85,523.45h-99.32v-33.53h99.32v33.53Z"/>
+        <path class="ls1" d="M1265.72,489.41v133.78h33.11l.05-66.63h99.65l-.05,66.63h33.39v-133.78c0-18-14.59-32.6-32.6-32.6h-100.95c-18,0-32.6,14.59-32.6,32.6ZM1398.48,523.45h-99.65v-33.53h99.65v33.53Z"/>
+        <path class="ls1" d="M1556.72,462.88l-41.64,60.57-40.63-60.45c-2.6-3.87-6.96-6.2-11.63-6.2h-30.95l65.98,99.74v66.63h33.39v-66.63l67.05-99.74h-30.02c-4.62,0-8.93,2.27-11.55,6.07Z"/>
+        <g>
+          <path class="ls0" d="M1004.02,541.9l-9.82,16.98c-.37.61-.83,1.07-1.39,1.44-.61.33-1.26.51-1.96.49h-19.59c-.68.02-1.32-.15-1.92-.48-.01,0-.02,0-.04-.01-.56-.36-1.07-.83-1.39-1.44l-9.82-16.98c-.7-1.12-.7-2.56-.05-3.77,0-.05.05-.05.05-.09l9.67-16.72.2-.35c.36-.55.83-.97,1.34-1.3.61-.33,1.26-.51,1.95-.51h19.59c.7,0,1.35.19,1.96.51.51.33.97.75,1.34,1.3l.2.35,9.33,16.13.39.69c.61,1.21.61,2.65-.05,3.77Z"/>
+          <path class="ls1" d="M969.31,560.32l-.28.51-29.63,51.37c-4.05,6.8-11.4,10.98-19.32,10.98h-28.6l43.96-76.21c2.51-4.32,2.51-9.62,0-13.96l-43.96-76.21h28.6c7.92,0,15.26,4.15,19.32,10.98l29.63,51.37.28.51c-.51.33-.98.75-1.34,1.3l-.2.35-9.67,16.72s-.05.05-.05.09c-.65,1.21-.65,2.65.05,3.77l9.82,16.98c.32.61.83,1.07,1.39,1.44Z"/>
+          <path class="ls1" d="M1026.35,546.41l44.29,76.77h-28.61c-7.91,0-15.25-4.18-19.31-10.98l-29.63-51.37-.28-.51c.56-.36,1.02-.83,1.39-1.44l9.82-16.98c.65-1.12.65-2.56.05-3.77l-.39-.69-9.33-16.13-.2-.35c-.37-.55-.83-.97-1.34-1.3l10.73-18.59,19.08-33.08s.06-.09.09-.14c3.33-5.59,9-9.62,15.67-10.73.18-.04.35-.06.53-.08.39-.06.77-.11,1.16-.14.64-.07,1.28-.09,1.95-.09h28.61l-7.81,13.54-18.16,31.49-18.31,31.74c-2.09,3.99-2.09,8.84,0,12.84Z"/>
+        </g>
+      </svg>
+    </div>
 
-    <!-- Card -->
-    <section class="card">
-      <div class="card-head" style="margin-bottom:4px">
-        <div>
-          <h2 class="card-title">Create account</h2>
-          <p class="card-desc">
-            This keeps your unreconciled data private and persistent.
-          </p>
-        </div>
+    <!-- Form body -->
+    <div class="login-body">
+      <div class="login-heading">
+        <h1>Create an account</h1>
+        <p>Set up your private reconciliation workspace.</p>
       </div>
 
       {% if message %}
-      <div class="msg" style="margin-top:14px">
-        <div class="msg-dot"></div>
-        <div><strong>Status:</strong> {{ message }}</div>
+      <div class="login-alert {% if 'success' in message.lower() or 'created' in message.lower() %}success{% endif %}">
+        <div class="login-alert-dot"></div>
+        <div>{{ message }}</div>
       </div>
       {% endif %}
 
-      <form action="/signup" method="post">
-        <div class="row">
-          <div>
-            <label>Email address</label>
-            <input class="inp" name="email" type="email" required autocomplete="email" />
-          </div>
-
-          <div>
-            <label>Password</label>
-            <input class="inp" name="password" type="password" required autocomplete="new-password" />
-          </div>
+      <form action="/signup" method="post" class="login-form">
+        <div class="field">
+          <label for="email">Email address</label>
+          <input id="email" name="email" type="email" placeholder="you@company.com" required autocomplete="email" />
         </div>
 
-        <div class="auth-actions">
-          <button type="submit">Create account</button>
-          <a class="btn ghost" href="/login">Back to login</a>
+        <div class="field">
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" placeholder="••••••••" required autocomplete="new-password" />
+          <span class="field-hint">Use a strong password with letters and numbers.</span>
         </div>
 
-        <div class="auth-links">
-          Already registered? <a href="/login">Login here</a>.
-        </div>
+        <button type="submit" class="login-btn">Create account</button>
       </form>
-    </section>
+
+      <div class="terms-note">
+        By creating an account you agree to the internal<br>use policy of the WEBXPAY reconciliation platform.
+      </div>
+
+      <hr class="divider" />
+
+      <div class="login-footer">
+        Already have an account? <a href="/login">Sign in here</a>
+      </div>
+
+      <div class="login-tag">WEBXPAY Reconciliation Platform</div>
+    </div>
 
   </div>
 </body>
