@@ -78,6 +78,44 @@
     .hidden { display: none !important; }
     .top-actions .btn { margin-right: 8px; }
 
+    .error-trace-panel {
+      margin: 12px 0 18px;
+      border: 1px solid #fecaca;
+      border-radius: 8px;
+      background: #fff7f7;
+      overflow: hidden;
+    }
+
+    .error-trace-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      border-bottom: 1px solid #fecaca;
+      color: #991b1b;
+      font-size: 13px;
+      font-weight: 800;
+    }
+
+    .error-log-name {
+      color: #7f1d1d;
+      font-family: Consolas, Monaco, monospace;
+      font-weight: 600;
+    }
+
+    .error-trace {
+      margin: 0;
+      padding: 12px;
+      max-height: 360px;
+      overflow: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      background: #fff;
+      color: #111827;
+      font: 12px/1.45 Consolas, Monaco, monospace;
+    }
+
     /* Sidebar Navigation - Enterprise Grade */
     .page-layout {
       display: flex;
@@ -515,6 +553,18 @@
       <div class="msg">
         <div class="msg-dot"></div>
         <div><strong>Status:</strong> {{ message }}</div>
+      </div>
+      {% endif %}
+
+      {% if reconciliation_error_trace %}
+      <div class="error-trace-panel">
+        <div class="error-trace-head">
+          <span>Full reconciliation error</span>
+          {% if reconciliation_error_log %}
+          <span class="error-log-name">logs/{{ reconciliation_error_log }}</span>
+          {% endif %}
+        </div>
+        <pre class="error-trace">{{ reconciliation_error_trace }}</pre>
       </div>
       {% endif %}
 

@@ -12,6 +12,10 @@ import math
 from collections import defaultdict
 from datetime import datetime, timedelta
 import shutil
+import os
+import logging
+import traceback
+from logging.handlers import RotatingFileHandler
 
 import db
 from recon_engine import (
@@ -103,6 +107,9 @@ from ai_mapper import infer_column_mapping
 APP_DIR = Path(__file__).resolve().parent
 UPLOAD_DIR = APP_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
+LOG_DIR = APP_DIR / "logs"
+LOG_DIR.mkdir(exist_ok=True)
+RECONCILIATION_ERROR_LOG = LOG_DIR / "reconciliation_errors.log"
 
 def _as_hnb_cs_portal_df(df: pd.DataFrame) -> pd.DataFrame:
   """
@@ -407,8 +414,26 @@ def output_hnb_not_in_bank_path(user_id: int) -> Path:
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50MB
 
-import os
 app.secret_key = os.environ.get("FLASK_SECRET_KEY")
+
+def _configure_reconciliation_logging():
+  for handler in app.logger.handlers:
+    if getattr(handler, "baseFilename", None) == str(RECONCILIATION_ERROR_LOG):
+      return
+
+  handler = RotatingFileHandler(
+    str(RECONCILIATION_ERROR_LOG),
+    maxBytes=2_000_000,
+    backupCount=5,
+    encoding="utf-8",
+  )
+  handler.setLevel(logging.ERROR)
+  handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+  app.logger.addHandler(handler)
+  app.logger.setLevel(logging.INFO)
+
+
+_configure_reconciliation_logging()
 
 db.init_db()
 
@@ -764,6 +789,100 @@ def login_required(fn):
     if "user_id" not in session:
       return redirect(url_for("login"))
     return fn(*args, **kwargs)
+  return wrapper
+
+def _request_file_context() -> dict:
+  files = {}
+  for field in (
+    "portal_files",
+    "bank_files",
+    "hnb_domestic_file",
+    "hnb_foreign_file",
+    "hnb_dcc_file",
+  ):
+    try:
+      names = [
+        secure_filename(f.filename)
+        for f in request.files.getlist(field)
+        if f and getattr(f, "filename", "")
+      ]
+      if names:
+        files[field] = names
+    except Exception as file_err:
+      files[field] = [f"Could not read uploaded file names: {file_err}"]
+  return files
+
+def _record_reconciliation_error(exc: Exception, label: str = "Reconciliation") -> str:
+  now = datetime.now()
+  user_part = "".join(
+    ch for ch in str(session.get("user_id", "unknown"))
+    if ch.isalnum() or ch in ("-", "_")
+  ) or "unknown"
+  log_name = f"reconciliation_error_user_{user_part}_{now.strftime('%Y%m%d_%H%M%S_%f')}.log"
+  log_path = LOG_DIR / log_name
+
+  form_context = {}
+  for key in ("channel", "bank", "metric", "hnb_monthly_month", "hnb_monthly_year"):
+    try:
+      val = request.form.get(key)
+      if val:
+        form_context[key] = val
+    except Exception as form_err:
+      form_context[key] = f"Could not read form value: {form_err}"
+
+  trace = traceback.format_exc()
+  if not trace or trace.strip() == "NoneType: None":
+    trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+  detail_text = "\n".join([
+    f"{label} failed at {now.strftime('%Y-%m-%d %H:%M:%S')}",
+    f"User ID: {session.get('user_id', 'unknown')}",
+    f"Request: {request.method} {request.path}",
+    f"Form: {json.dumps(form_context, ensure_ascii=False)}",
+    f"Uploaded files: {json.dumps(_request_file_context(), ensure_ascii=False)}",
+    "",
+    "Exception:",
+    f"{type(exc).__name__}: {exc}",
+    "",
+    "Full traceback:",
+    trace,
+  ]).rstrip() + "\n"
+
+  try:
+    log_path.write_text(detail_text, encoding="utf-8")
+    session["last_reconciliation_error_log"] = log_name
+  except Exception as write_err:
+    app.logger.error("Could not write reconciliation error detail file: %s", write_err)
+
+  app.logger.error("%s failed. Full detail file: %s\n%s", label, log_path, detail_text)
+  return log_name
+
+def _load_last_reconciliation_error():
+  log_name = session.pop("last_reconciliation_error_log", None)
+  if not log_name:
+    return None, None
+
+  log_name = Path(log_name).name
+  log_path = LOG_DIR / log_name
+  try:
+    return log_name, log_path.read_text(encoding="utf-8")
+  except Exception as read_err:
+    return log_name, f"Could not read full error log {log_name}: {read_err}"
+
+def _reconciliation_error_response(exc: Exception, label: str = "Reconciliation"):
+  log_name = _record_reconciliation_error(exc, label=label)
+  return redirect(url_for(
+    "home",
+    msg=f"{label} failed: {type(exc).__name__}: {exc}. Full error is shown below and saved to logs/{log_name}."
+  ))
+
+def log_reconciliation_errors(fn):
+  @wraps(fn)
+  def wrapper(*args, **kwargs):
+    try:
+      return fn(*args, **kwargs)
+    except Exception as exc:
+      return _reconciliation_error_response(exc)
   return wrapper
 
 @app.get("/signup")
@@ -1711,6 +1830,7 @@ def _recalculate_hnb_monthly_pos_revenue(user_id: int):
 @login_required
 def home():
   msg = request.args.get("msg")
+  reconciliation_error_log, reconciliation_error_trace = _load_last_reconciliation_error()
   user_id = int(session["user_id"])
 
   q_channel = (request.args.get("channel") or "").strip().lower()
@@ -2150,6 +2270,8 @@ def home():
       "index.html",
       stats=get_stats(),
       message=msg,
+      reconciliation_error_log=reconciliation_error_log,
+      reconciliation_error_trace=reconciliation_error_trace,
       portal_daily=portal_daily,
       last_bank_payment_dates=last_bank_payment_dates,
       selected_channel=selected_channel,
@@ -2533,6 +2655,7 @@ def reset():
 
 @app.post("/reconcile")
 @login_required
+@log_reconciliation_errors
 def reconcile():
   cleanup_old_uploads(days=5)
   cleanup_old_gmv_archives(days=5)
@@ -2661,7 +2784,7 @@ def reconcile():
       portal_file_rows[save_path.name] = int(len(df))
 
     except Exception as e:
-      return redirect(url_for("home", msg=f"Failed to read PORTAL file: {save_path.name}. {e}"))
+      return _reconciliation_error_response(e, label=f"Failed to read PORTAL file {save_path.name}")
 
     # HNB USD-USD revenue — 2-file flow (commission report + bank statement)
     # Pass raw data - prep happens in calc_hnb_usd_usd_reconciliation
@@ -2896,7 +3019,7 @@ def reconcile():
          df = read_excel_any(save_path)
          bank_file_rows[save_path.name] = int(len(df))
       except Exception as e:
-        return redirect(url_for("home", msg=f"Failed to read BANK file: {save_path.name}. {e}"))
+        return _reconciliation_error_response(e, label=f"Failed to read BANK file {save_path.name}")
 
       # ✅ HNB POS Daily — transaction-level bank prep
       if ch == "pos" and bk == "hnb":
@@ -3603,7 +3726,7 @@ def reconcile():
 
     except Exception as e:
       conn.rollback()
-      return redirect(url_for("home", msg=f"HNB USD-USD Revenue failed: {e}"))
+      return _reconciliation_error_response(e, label="HNB USD-USD Revenue")
     finally:
       conn.close()
 
@@ -3816,7 +3939,7 @@ def reconcile():
 
     except Exception as e:
       conn.rollback()
-      return redirect(url_for("home", msg=f"Commercial Revenue failed: {e}"))
+      return _reconciliation_error_response(e, label="Commercial Revenue")
 
     finally:
       conn.close()
@@ -3952,7 +4075,7 @@ def reconcile():
 
     except Exception as e:
       conn.rollback()
-      return redirect(url_for("home", msg=f"Seylan JustPay Revenue failed: {e}"))
+      return _reconciliation_error_response(e, label="Seylan JustPay Revenue")
 
     finally:
       conn.close()
@@ -4062,7 +4185,7 @@ def reconcile():
 
     except Exception as e:
       conn.rollback()
-      return redirect(url_for("home", msg=f"Seylan MPGS Revenue failed: {e}"))
+      return _reconciliation_error_response(e, label="Seylan MPGS Revenue")
     finally:
       conn.close()
 
@@ -4206,7 +4329,7 @@ def reconcile():
 
     except Exception as e:
       conn.rollback()
-      return redirect(url_for("home", msg=f"HNB Revenue failed: {e}"))
+      return _reconciliation_error_response(e, label="HNB Revenue")
     finally:
       conn.close()
 
@@ -4739,9 +4862,7 @@ def reconcile():
 
     except Exception as _hnb_gmv_err:
       conn.rollback()
-      print(f"[HNB IPG GMV] Reconciliation error: {_hnb_gmv_err}")
-      import traceback; traceback.print_exc()
-      return redirect(url_for("home", msg=f"HNB IPG GMV reconciliation failed: {_hnb_gmv_err}"))
+      return _reconciliation_error_response(_hnb_gmv_err, label="HNB IPG GMV reconciliation")
     finally:
       conn.close()
 
@@ -7183,5 +7304,3 @@ def report_download():
 
 if __name__ == "__main__":
   app.run(host="0.0.0.0", port=5000, debug=True)
-
-
