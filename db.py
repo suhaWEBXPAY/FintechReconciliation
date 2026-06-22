@@ -19,8 +19,10 @@ from werkzeug.security import generate_password_hash, check_password_hash
 ALLOWED_CHANNELS = {"pos", "ipg"}
 ALLOWED_BANKS = {"dfcc", "hnb", "hnb_monthly",
                  "hnb_ipg_gmv",  # HNB IPG GMV: auto-splits into SLT/LKR/USD
+                 "seylan_test",  # Seylan Test: 1 portal vs many bank files, Seylan/Google gateways
                  "seylan_justpay", "seylan_mpgs_288", "seylan_mpgs_250", "seylan_mpgs_251",
                  "seylan_mpgs_313", "seylan_mpgs_326",
+                 "sampath",  # Sampath IPG GMV: date + amount matching
                  "commercial", "ntb", "hnb_usd_usd",
                  "seylan_mpgs_revenue", "hnb_revenue"}  # hnb_revenue: HNB revenue calculation
 
@@ -29,9 +31,11 @@ POS_BANKS = {"dfcc", "hnb", "hnb_monthly"}
 # GMV: hnb_ipg_gmv (auto-splits into SLT/LKR/USD), commercial, ntb, seylan_justpay, seylan_mpgs_*
 # Revenue: hnb_usd_usd, commercial, seylan_justpay, seylan_revenue
 IPG_BANKS = {"hnb_ipg_gmv",  # HNB: auto-splits into SLT/LKR/USD
+             "seylan_test",  # Seylan Test (GMV): Seylan/Google gateways, multi bank files
              "commercial", "ntb",
              "seylan_justpay", "seylan_mpgs_288", "seylan_mpgs_250", "seylan_mpgs_251",
              "seylan_mpgs_313", "seylan_mpgs_326",
+             "sampath",  # Sampath IPG GMV: date + amount matching
              "hnb_usd_usd", "seylan_mpgs_revenue", "hnb_revenue"}
 
 # ✅ Summary-mode reconciliations (do NOT use open_* tables)
@@ -829,6 +833,7 @@ def fetch_hnb_pos_carried_forward(user_id: int) -> pd.DataFrame:
         raw_json,
         amount AS PORTAL_AMOUNT,
         source_file,
+        transaction_date AS TRANSACTION_DATE,
         inserted_at
       FROM unreconciled_portal
       WHERE user_id = ?
@@ -840,7 +845,7 @@ def fetch_hnb_pos_carried_forward(user_id: int) -> pd.DataFrame:
       (int(user_id),)
     )
     if df.empty:
-      return pd.DataFrame(columns=["MID", "MERCHANT_NAME", "PORTAL_AMOUNT", "CARRIED_FORWARD", "CARRIED_FROM"])
+      return pd.DataFrame(columns=["MID", "MERCHANT_NAME", "PORTAL_AMOUNT", "CARRIED_FORWARD", "CARRIED_FROM", "TRANSACTION_DATE"])
 
     # Extract MERCHANT_NAME from raw_json
     import json
@@ -856,7 +861,7 @@ def fetch_hnb_pos_carried_forward(user_id: int) -> pd.DataFrame:
     df["CARRIED_FROM"] = df["inserted_at"]
     df["_carried_id"] = df["id"]  # Keep ID for deletion after matching
 
-    return df[["MID", "MERCHANT_NAME", "PORTAL_AMOUNT", "CARRIED_FORWARD", "CARRIED_FROM", "_carried_id", "source_file"]]
+    return df[["MID", "MERCHANT_NAME", "PORTAL_AMOUNT", "CARRIED_FORWARD", "CARRIED_FROM", "TRANSACTION_DATE", "_carried_id", "source_file"]]
   finally:
     conn.close()
 

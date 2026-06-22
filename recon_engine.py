@@ -501,8 +501,13 @@ def recheck_not_in_bank_by_mid_amount(
             still_rows.append(p.to_dict())
 
     recovered_df = pd.DataFrame(recovered_rows, columns=["MID","MERCHANT_NAME","PORTAL_AMOUNT","BANK_MERCHANT_NAME","BANK_AMOUNT"])
-    # Preserve TRANSACTION_DATE for month/year in export
-    still_not_in_bank_df = pd.DataFrame(still_rows, columns=["MID","MERCHANT_NAME","PORTAL_AMOUNT","TRANSACTION_DATE"])
+    # Preserve TRANSACTION_DATE (month/year export) AND CARRIED_FORWARD (de-dup in DB) from the input rows
+    if still_rows:
+      still_not_in_bank_df = pd.DataFrame(still_rows)
+      if "CARRIED_FORWARD" in still_not_in_bank_df.columns:
+        still_not_in_bank_df["CARRIED_FORWARD"] = (still_not_in_bank_df["CARRIED_FORWARD"] == True)
+    else:
+      still_not_in_bank_df = pd.DataFrame(columns=["MID","MERCHANT_NAME","PORTAL_AMOUNT","TRANSACTION_DATE"])
 
     return recovered_df, still_not_in_bank_df
 
@@ -607,20 +612,11 @@ def prep_portal_hnb_pos_summary(
 
   # Extract MONTH and normalize date from Date Time column
   if date_col:
-    def extract_month(x):
-      try:
-        dt = pd.to_datetime(x)
-        return dt.strftime("%b %Y")
-      except:
-        return ""
-    def normalize_date(x):
-      try:
-        dt = pd.to_datetime(x)
-        return dt.strftime("%Y-%m-%d")
-      except:
-        return ""
-    tmp["REPORT_MONTH"] = tmp["__date_raw"].apply(extract_month)
-    tmp["TXN_DATE_NORM"] = tmp["__date_raw"].apply(normalize_date)
+    # ✅ Parse the whole column once (vectorized) instead of calling pd.to_datetime
+    # per row — major speedup on large POS files. NaT rows become "" (same as before).
+    _dt = pd.to_datetime(tmp["__date_raw"], errors="coerce")
+    tmp["REPORT_MONTH"] = _dt.dt.strftime("%b %Y").fillna("")
+    tmp["TXN_DATE_NORM"] = _dt.dt.strftime("%Y-%m-%d").fillna("")
   else:
     tmp["REPORT_MONTH"] = ""
     tmp["TXN_DATE_NORM"] = ""
@@ -1105,7 +1101,21 @@ def reconcile_hnb_pos_summary(
 
   matched_df        = pd.DataFrame(matched,        columns=["MID", "MERCHANT_NAME", "PORTAL_AMOUNT", "BANK_AMOUNT", "TRANSACTION_DATE"])       if matched        else _empty_matched
   mismatch_df       = pd.DataFrame(mismatches,     columns=["MID", "MERCHANT_NAME", "PORTAL_AMOUNT", "BANK_AMOUNT", "DIFFERENCE", "TRANSACTION_DATE"]) if mismatches else _empty_mismatch
-  not_in_bank_df    = pd.DataFrame(not_in_bank,    columns=["MID", "MERCHANT_NAME", "PORTAL_AMOUNT", "TRANSACTION_DATE"])                      if not_in_bank    else _empty_not_in_bank
+  # ✅ Keep CARRIED_FORWARD/CARRIED_FROM on not_in_bank rows so the caller can tell
+  # already-carried items apart from new ones (prevents duplicate inserts each month).
+  if not_in_bank:
+    not_in_bank_df = pd.DataFrame(not_in_bank)
+    for _col in ["MID", "MERCHANT_NAME", "PORTAL_AMOUNT", "TRANSACTION_DATE"]:
+      if _col not in not_in_bank_df.columns:
+        not_in_bank_df[_col] = None
+    # NaN is truthy in the caller's r.get(...) check, so coerce missing → False
+    if "CARRIED_FORWARD" in not_in_bank_df.columns:
+      not_in_bank_df["CARRIED_FORWARD"] = (not_in_bank_df["CARRIED_FORWARD"] == True)
+    else:
+      not_in_bank_df["CARRIED_FORWARD"] = False
+      not_in_bank_df["CARRIED_FROM"] = None
+  else:
+    not_in_bank_df = _empty_not_in_bank
   not_in_portal_df  = pd.DataFrame(not_in_portal,  columns=["MID", "MERCHANT_NAME", "BANK_AMOUNT"])                       if not_in_portal  else _empty_not_in_portal
 
   return matched_df, mismatch_df, not_in_bank_df, not_in_portal_df
@@ -2364,7 +2374,9 @@ def prep_bank_seylan_mpgs_288(df: pd.DataFrame, source_file: str = "") -> pd.Dat
     axis=1
   )
 
-  out["txn_date_norm"] = out["txn_date_raw"].apply(_norm_date)
+  # ✅ Bank TranDate is day-first (DD/MM/YY, e.g. 01/06/26 = 1 June 2026).
+  # Force day-first parsing so it matches the portal's ISO date.
+  out["txn_date_norm"] = out["txn_date_raw"].apply(lambda v: _norm_date(v, dayfirst=True))
 
   fl = out["card_raw"].apply(_card_first6_last1)
   out["card_first6"] = fl.apply(lambda x: x[0])
@@ -2390,6 +2402,180 @@ def prep_bank_seylan_mpgs_288(df: pd.DataFrame, source_file: str = "") -> pd.Dat
     "card_raw",
     "card_first6",
     "card_last1",
+    "amount_norm",
+    "source_file",
+    "raw_cols",
+    "raw_json",
+  ]]
+
+
+# ============================================================
+# ✅ Sampath — GMV IPG
+# Portal: Transaction Date | Transaction in Processing Amount
+# Bank:   ADDED DATE | TRXN AMOUNT   (NET AMOUNT + COMMISSION stored for display)
+# Match key: date (time ignored) | amount
+#   Portal date e.g. "2026-06-15 00:00:00"; Bank date e.g. "6/15/26 9:27 PM"
+#   -> both normalize to "2026-06-15".
+# ============================================================
+
+def _sampath_amount(v):
+  """Parse an amount tolerant of thousands separators, then normalize to 2dp."""
+  if v is None or pd.isna(v):
+    return None
+  return _norm_amount(str(v).replace(",", "").strip())
+
+
+def prep_portal_sampath(df: pd.DataFrame, source_file: str = "") -> pd.DataFrame:
+  """
+  Sampath IPG GMV — portal side.
+  - Auto-detect header row (file may have title rows above column names).
+  - Match key: txn_date (date only, time ignored) | amount
+  """
+  df = df.copy()
+  df = _reset_header_from_df(df, ["Gateway", "Transaction Date", "Transaction in Processing Amount"])
+  df = _drop_empty_rows(df)
+
+  # ✅ Filter Gateway = "Sampath Paycorp - Lanka QR" before reconciling
+  gateway_col = _find_col_any(df, ["Gateway", "GATEWAY", "Payment Gateway"])
+  if not gateway_col:
+    raise ValueError(
+      "Sampath portal missing Gateway column. "
+      f"Found columns: {list(df.columns)}"
+    )
+
+  df = df.loc[
+    df[gateway_col].astype(str).str.contains(
+      r"sampath\s*paycorp\s*-\s*lanka\s*qr",
+      case=False, na=False
+    )
+  ].copy()
+
+  if df.empty:
+    return pd.DataFrame(columns=[
+      "match_key", "alt_match_key", "txn_date_norm", "card_raw",
+      "amount_norm", "source_file", "raw_cols", "raw_json",
+    ])
+
+  date_col = _find_col_any(df, [
+    "Transaction Date", "Txn Date", "Transaction_Date", "Date", "TRNX_DATE"
+  ])
+  amt_col = _find_col_any(df, [
+    "Transaction in Processing Amount", "Processing Amount",
+    "Amount", "AMOUNT", "Transaction Amount"
+  ])
+
+  if not date_col or not amt_col:
+    raise ValueError(
+      "Sampath portal file missing required columns. Need "
+      "Transaction Date, Transaction in Processing Amount. "
+      f"Found columns: {list(df.columns)}"
+    )
+
+  out = pd.DataFrame({
+    "txn_date_raw": df[date_col],
+    "amount":       df[amt_col],
+  })
+
+  out["raw_cols"] = json.dumps(list(df.columns))
+  out["raw_json"] = df.apply(
+    lambda r: json.dumps(
+      {k: (None if pd.isna(v) else (v.item() if hasattr(v, "item") else v))
+       for k, v in r.to_dict().items()},
+      default=str
+    ),
+    axis=1
+  )
+
+  out["txn_date_norm"] = out["txn_date_raw"].apply(_norm_date)   # date only, time dropped
+  out["amount_norm"]   = out["amount"].apply(_sampath_amount)
+  out["card_raw"]      = ""
+
+  # Drop unusable rows
+  out = out.loc[out["txn_date_norm"].astype(str).str.strip().ne("")].copy()
+  out = out.loc[out["amount_norm"].notna()].copy()
+
+  # ✅ MATCH KEY: date | amount
+  out["match_key"] = out.apply(
+    lambda r: f'{r["txn_date_norm"]}|{_amt_key(r["amount_norm"])}',
+    axis=1
+  )
+  out["alt_match_key"] = out["match_key"]
+  out["source_file"]   = source_file
+
+  return out[[
+    "match_key",
+    "alt_match_key",
+    "txn_date_norm",
+    "card_raw",
+    "amount_norm",
+    "source_file",
+    "raw_cols",
+    "raw_json",
+  ]]
+
+
+def prep_bank_sampath(df: pd.DataFrame, source_file: str = "") -> pd.DataFrame:
+  """
+  Sampath IPG GMV — bank side.
+  - Auto-detect header row (file may have title rows above column names).
+  - Match key: ADDED DATE (date only, time ignored) | TRXN AMOUNT
+  - NET AMOUNT and COMMISSION are preserved in raw_json for display/export.
+  - Bank date is month-first (e.g. "6/15/26 9:27 PM").
+  """
+  df = df.copy()
+  df = _reset_header_from_df(df, ["ADDED DATE", "TRXN AMOUNT"])
+  df = _drop_empty_rows(df)
+
+  date_col = _find_col_any(df, [
+    "ADDED DATE", "ADDED_DATE", "Added Date", "ADDEDDATE", "Transaction Date", "Date"
+  ])
+  amt_col = _find_col_any(df, [
+    "TRXN AMOUNT", "TRXN_AMOUNT", "TRXNAMOUNT", "Trxn Amount",
+    "Transaction Amount", "Amount", "AMOUNT"
+  ])
+
+  if not date_col or not amt_col:
+    raise ValueError(
+      "Sampath bank file missing required columns. Need "
+      "ADDED DATE, TRXN AMOUNT. "
+      f"Found columns: {list(df.columns)}"
+    )
+
+  out = pd.DataFrame({
+    "txn_date_raw": df[date_col],
+    "amount":       df[amt_col],
+  })
+
+  out["raw_cols"] = json.dumps(list(df.columns))
+  out["raw_json"] = df.apply(
+    lambda r: json.dumps(
+      {k: (None if pd.isna(v) else (v.item() if hasattr(v, "item") else v))
+       for k, v in r.to_dict().items()},
+      default=str
+    ),
+    axis=1
+  )
+
+  # Bank date is month-first ("6/15/26 9:27 PM"); _norm_date tries month-first first.
+  out["txn_date_norm"] = out["txn_date_raw"].apply(_norm_date)
+  out["amount_norm"]   = out["amount"].apply(_sampath_amount)
+  out["card_raw"]      = ""
+
+  # Drop unusable rows
+  out = out.loc[out["txn_date_norm"].astype(str).str.strip().ne("")].copy()
+  out = out.loc[out["amount_norm"].notna()].copy()
+
+  # ✅ MATCH KEY: date | amount
+  out["match_key"] = out.apply(
+    lambda r: f'{r["txn_date_norm"]}|{_amt_key(r["amount_norm"])}',
+    axis=1
+  )
+  out["source_file"] = source_file
+
+  return out[[
+    "match_key",
+    "txn_date_norm",
+    "card_raw",
     "amount_norm",
     "source_file",
     "raw_cols",
@@ -2610,7 +2796,9 @@ def prep_bank_seylan_mpgs_250(df: pd.DataFrame, source_file: str = "") -> pd.Dat
         axis=1
     ).values
 
-    out["txn_date_norm"] = out["txn_date_raw"].apply(_norm_date)
+    # ✅ Bank TranDate is day-first (DD/MM/YY, e.g. 01/06/26 = 1 June 2026).
+    # Force day-first parsing so it matches the portal's ISO date.
+    out["txn_date_norm"] = out["txn_date_raw"].apply(lambda v: _norm_date(v, dayfirst=True))
 
     fl = out["card_raw"].apply(_card_first6_last1)
     out["card_first6"] = fl.apply(lambda x: x[0])
@@ -2864,7 +3052,9 @@ def prep_bank_seylan_mpgs_251(df: pd.DataFrame, source_file: str = "") -> pd.Dat
         axis=1
     ).values
 
-    out["txn_date_norm"] = out["txn_date_raw"].apply(_norm_date)
+    # ✅ Bank TranDate is day-first (DD/MM/YY, e.g. 01/06/26 = 1 June 2026).
+    # Force day-first parsing so it matches the portal's ISO date.
+    out["txn_date_norm"] = out["txn_date_raw"].apply(lambda v: _norm_date(v, dayfirst=True))
 
     fl = out["card_raw"].apply(_card_first6_last1)
     out["card_first6"] = fl.apply(lambda x: x[0])
@@ -3084,7 +3274,9 @@ def prep_bank_seylan_mpgs_313(df: pd.DataFrame, source_file: str = "") -> pd.Dat
         axis=1
     ).values
 
-    out["txn_date_norm"] = out["txn_date_raw"].apply(_norm_date)
+    # ✅ Bank TranDate is day-first (DD/MM/YY, e.g. 01/06/26 = 1 June 2026).
+    # Force day-first parsing so it matches the portal's ISO date.
+    out["txn_date_norm"] = out["txn_date_raw"].apply(lambda v: _norm_date(v, dayfirst=True))
 
     fl = out["card_raw"].apply(_card_first6_last1)
     out["card_first6"] = fl.apply(lambda x: x[0])
@@ -3304,7 +3496,9 @@ def prep_bank_seylan_mpgs_326(df: pd.DataFrame, source_file: str = "") -> pd.Dat
         axis=1
     ).values
 
-    out["txn_date_norm"] = out["txn_date_raw"].apply(_norm_date)
+    # ✅ Bank TranDate is day-first (DD/MM/YY, e.g. 01/06/26 = 1 June 2026).
+    # Force day-first parsing so it matches the portal's ISO date.
+    out["txn_date_norm"] = out["txn_date_raw"].apply(lambda v: _norm_date(v, dayfirst=True))
 
     fl = out["card_raw"].apply(_card_first6_last1)
     out["card_first6"] = fl.apply(lambda x: x[0])

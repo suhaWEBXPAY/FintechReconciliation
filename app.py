@@ -55,6 +55,8 @@ from recon_engine import (
   prep_bank_seylan_ipg_generic,
   prep_portal_seylan_mpgs_288,
   prep_bank_seylan_mpgs_288,
+  prep_portal_sampath,
+  prep_bank_sampath,
   prep_portal_seylan_mpgs_250,
   prep_bank_seylan_mpgs_250,
   prep_portal_seylan_mpgs_251,
@@ -956,6 +958,7 @@ def dashboard():
     "hnb": "HNB",
     # IPG GMV
     "hnb_ipg_gmv": "HNB",  # Auto-splits into SLT/LKR/USD
+    "seylan_test": "Seylan - Total",  # stored in DB as bank='Seylan - Total'
     "commercial": "Commercial Bank",
     "ntb": "NTB",
     "seylan_justpay": "Seylan • JustPay",
@@ -964,6 +967,7 @@ def dashboard():
     "seylan_mpgs_251": "Seylan MPGS 251",
     "seylan_mpgs_313": "Seylan MPGS 313",
     "seylan_mpgs_326": "Seylan MPGS 326",
+    "sampath": "Sampath",
     # IPG Revenue
     "hnb_usd_usd": "HNB USD-USD",
     "commercial_revenue": "Commercial Bank Revenue",
@@ -1047,6 +1051,12 @@ def dashboard():
         where_reconciled += _hnb_base + _hnb_type
         where_unreconciled += _hnb_base + _hnb_type
         where_dates += _hnb_base
+      elif bank_filter == "seylan_test":
+        # Seylan Test stores all rows under bank='Seylan - Total'
+        _seylan_base = " AND bank='Seylan - Total' AND channel='ipg'"
+        where_reconciled += _seylan_base
+        where_unreconciled += _seylan_base
+        where_dates += _seylan_base
       else:
         where_reconciled += f" AND bank='{bank_filter}'"
         where_unreconciled += f" AND bank='{bank_filter}'"
@@ -1178,6 +1188,8 @@ def dashboard():
           table_where_base += " AND (type='gmv' OR type IS NULL)"
         else:
           table_where_base += " AND type='revenue'"
+      elif bank_filter == "seylan_test":
+        table_where_base += " AND bank='Seylan - Total' AND channel='ipg'"
       else:
         table_where_base += f" AND bank='{bank_filter}'"
 
@@ -1444,6 +1456,8 @@ def dashboard():
       if bank_filter:
         if bank_filter in ("hnb_ipg_gmv", "hnb_revenue"):
           age_where += " AND UPPER(bank) LIKE 'HNB %' AND channel='ipg'"
+        elif bank_filter == "seylan_test":
+          age_where += " AND bank='Seylan - Total' AND channel='ipg'"
         else:
           age_where += f" AND bank='{bank_filter}'"
       if date_from and date_to:
@@ -2627,6 +2641,38 @@ def reset():
     return redirect(url_for("home", msg="Cleared HNB IPG GMV data."))
 
   # =========================================================
+  # ✅ SEYLAN TEST GMV RESET — stored under bank='Seylan - Total'
+  # =========================================================
+  if metric == "gmv" and ch == "ipg" and bk == "seylan_test":
+    try:
+      p = output_xlsx_path(user_id, ch, bk)
+      if p.exists():
+        p.unlink()
+    except Exception:
+      pass
+
+    conn = db.connect()
+    try:
+      pt, bt = db.ensure_mode_tables(conn, ch, bk)
+      conn.execute(f"DELETE FROM {pt} WHERE user_id=?", (int(user_id),))
+      conn.execute(f"DELETE FROM {bt} WHERE user_id=?", (int(user_id),))
+      conn.execute(
+        "DELETE FROM recon_runs WHERE user_id=? AND channel=? AND bank=?",
+        (int(user_id), ch, bk)
+      )
+      for tbl in ("reconciled_portal", "reconciled_bank", "unreconciled_portal", "unreconciled_bank"):
+        conn.execute(
+          f"DELETE FROM {tbl} WHERE user_id=? AND channel=? AND bank='Seylan - Total'",
+          (int(user_id), ch)
+        )
+      conn.commit()
+    finally:
+      conn.close()
+
+    db.set_meta(db.last_run_key(ch, bk), "", user_id=user_id)
+    return redirect(url_for("home", msg="Cleared Seylan Test data."))
+
+  # =========================================================
   # ✅ DEFAULT DB RESET
   # =========================================================
   db.reset_user_mode(user_id, ch, bk)
@@ -2770,6 +2816,10 @@ def reconcile():
   hnb_ipg_gmv_portal_frames = []
   hnb_ipg_gmv_bank_frames = []
 
+  # Seylan Test frames (1 portal vs many bank files; Seylan/Google gateways)
+  seylan_test_portal_frames = []
+  seylan_test_bank_frames = []
+
   for f in portal_files:
     if not f or not f.filename:
       continue
@@ -2878,6 +2928,75 @@ def reconcile():
       hnb_ipg_gmv_portal_frames.append(df_prep.copy())
       continue
 
+    # ✅ Seylan Test (GMV) — portal: filter Gateway to Seylan/Google, custom matching
+    if ch == "ipg" and bk == "seylan_test":
+      from recon_engine import _find_col_any, _find_header_row_hnb_cs_slt
+      df_prep = df.copy()
+      portal_keywords = ["Transaction Date", "Card Number", "Gateway", "Processing Amount", "Transaction Amount", "Amount"]
+      df_prep = _find_header_row_hnb_cs_slt(df_prep, portal_keywords)
+
+      # Filter Gateway column: keep only rows containing "Seylan" OR "Google"
+      gateway_col = _find_col_any(df_prep, ["Gateway", "GATEWAY", "Payment Gateway", "Channel"])
+      print(f"[Seylan Test portal] {save_path.name}: cols={list(df_prep.columns)[:12]}, gateway_col={gateway_col}")
+      if not gateway_col:
+        print(f"[Seylan Test portal] {save_path.name}: SKIPPED - no Gateway column found. Columns: {list(df_prep.columns)}")
+        continue
+      gw = df_prep[gateway_col].astype(str).str.strip()
+      mask_gw = gw.str.contains(r"seylan|google", case=False, na=False, regex=True)
+      df_prep = df_prep.loc[mask_gw].copy()
+      if df_prep.empty:
+        print(f"[Seylan Test portal] {save_path.name}: SKIPPED - no Seylan/Google rows in gateway column '{gateway_col}'.")
+        continue
+      df_prep["gateway_raw"] = df_prep[gateway_col].astype(str).str.strip()
+
+      # Required columns
+      date_col = _find_col_any(df_prep, ["Transaction Date", "TRANSACTION DATE", "Txn Date", "DATE"])
+      card_col = _find_col_any(df_prep, ["Card Number", "CARD NUMBER", "CardNumber", "CARD NO"])
+      amt_col = _find_col_any(df_prep, ["Transaction in Processing Amount", "Processing Amount", "Transaction Amount", "AMOUNT", "Amount"])
+      if not all([date_col, card_col, amt_col]):
+        print(f"[Seylan Test portal] {save_path.name}: SKIPPED - missing columns. date={date_col}, card={card_col}, amt={amt_col}")
+        continue
+
+      # Date: ignore time portion -> YYYY-MM-DD
+      df_prep["txn_date_norm"] = pd.to_datetime(df_prep[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
+      # Card: digits only, then first 4 + last 2
+      df_prep["card_clean"] = df_prep[card_col].astype(str).str.replace(r"[^0-9]", "", regex=True)
+      _cl = df_prep["card_clean"]
+      # first 4 + last 1 digit when long enough, else keep full cleaned card
+      df_prep["card_norm"] = _cl.where(_cl.str.len() < 5, _cl.str[:4] + _cl.str[-1:])
+      # Amount
+      df_prep["amount_norm"] = pd.to_numeric(
+        df_prep[amt_col].astype(str).str.replace(",", "", regex=False).str.strip(),
+        errors="coerce"
+      ).round(2)
+
+      # Drop rows missing any reconciliation field (blank/garbage rows)
+      df_prep = df_prep[
+        df_prep["txn_date_norm"].notna()
+        & (df_prep["card_clean"].str.len() > 0)
+        & df_prep["amount_norm"].notna()
+      ].copy()
+      if df_prep.empty:
+        print(f"[Seylan Test portal] {save_path.name}: SKIPPED - no valid rows after cleaning.")
+        continue
+
+      df_prep["amount_norm"] = df_prep["amount_norm"].fillna(0).round(2)
+      df_prep["match_key"] = (
+        df_prep["txn_date_norm"].fillna("") + "|" +
+        df_prep["card_norm"].fillna("") + "|" +
+        df_prep["amount_norm"].astype(str)
+      )
+      df_prep["source_file"] = save_path.name
+      # Raw rows for Excel export (all original columns)
+      original_cols = [c for c in df_prep.columns if c not in
+                       ["match_key", "txn_date_norm", "card_norm", "card_clean", "amount_norm", "gateway_raw", "source_file", "raw_json"]]
+      df_prep["raw_json"] = [
+        json.dumps({c: str(rec.get(c, "")) for c in original_cols}, ensure_ascii=False)
+        for rec in df_prep[original_cols].to_dict("records")
+      ]
+      seylan_test_portal_frames.append(df_prep.copy())
+      continue
+
     # ✅ Seylan Justpay
     if ch == "ipg" and bk == "seylan_justpay":
       p = prep_portal_seylan_justpay(df, source_file=save_path.name)
@@ -2887,6 +3006,12 @@ def reconcile():
     # ✅ Seylan MPGS 288 (GMV IPG)
     if ch == "ipg" and bk == "seylan_mpgs_288":
       p = prep_portal_seylan_mpgs_288(df, source_file=save_path.name)
+      portal_frames.append(_as_hnb_cs_portal_df(p))
+      continue
+
+    # ✅ Sampath (GMV IPG)
+    if ch == "ipg" and bk == "sampath":
+      p = prep_portal_sampath(df, source_file=save_path.name)
       portal_frames.append(_as_hnb_cs_portal_df(p))
       continue
 
@@ -3249,6 +3374,67 @@ def reconcile():
         hnb_ipg_gmv_bank_frames.append(df_prep.copy())
         continue
 
+      # ✅ Seylan Test (GMV) — bank: TranDate (DD/MM/YY) / CardNumber / TransactionAmt
+      if ch == "ipg" and bk == "seylan_test":
+        from recon_engine import _find_col_any, _find_header_row_hnb_cs_slt
+        df_prep = df.copy()
+        bank_keywords = ["TranDate", "Tran Date", "CardNumber", "Card Number", "TransactionAmt", "Transaction Amt", "Amount", "Date"]
+        df_prep = _find_header_row_hnb_cs_slt(df_prep, bank_keywords)
+        print(f"[Seylan Test bank] {save_path.name}: cols={list(df_prep.columns)[:12]}, rows={len(df_prep)}")
+
+        date_col = _find_col_any(df_prep, ["TranDate", "Tran Date", "Transaction Date", "TRNX_DATE", "DATE"])
+        card_col = _find_col_any(df_prep, ["CardNumber", "Card Number", "CARD_NUM", "CARD NO"])
+        amt_col = _find_col_any(df_prep, ["TransactionAmt", "Transaction Amt", "Transaction Amount", "TXN_AMOUNT", "AMOUNT", "Amount"])
+        if not all([date_col, card_col, amt_col]):
+          print(f"[Seylan Test bank] {save_path.name}: SKIPPED - missing columns. date={date_col}, card={card_col}, amt={amt_col}")
+          continue
+
+        # Date: bank uses DD/MM/YY (e.g. 01/06/26 -> 2026-06-01)
+        _raw_date = df_prep[date_col].astype(str).str.strip()
+        _dt = pd.to_datetime(_raw_date, format="%d/%m/%y", errors="coerce")
+        # Fallback for any rows not in DD/MM/YY (day-first general parse)
+        _missing = _dt.isna()
+        if _missing.any():
+          _dt = _dt.fillna(pd.to_datetime(_raw_date.where(_missing), dayfirst=True, errors="coerce"))
+        df_prep["txn_date_norm"] = _dt.dt.strftime("%Y-%m-%d")
+
+        # Card: digits only, then first 4 + last 2
+        df_prep["card_clean"] = df_prep[card_col].astype(str).str.replace(r"[^0-9]", "", regex=True)
+        _cl = df_prep["card_clean"]
+        # first 4 + last 1 digit when long enough, else keep full cleaned card
+        df_prep["card_norm"] = _cl.where(_cl.str.len() < 5, _cl.str[:4] + _cl.str[-1:])
+        # Amount
+        df_prep["amount_norm"] = pd.to_numeric(
+          df_prep[amt_col].astype(str).str.replace(",", "", regex=False).str.strip(),
+          errors="coerce"
+        ).round(2)
+
+        # Drop rows missing any reconciliation field
+        df_prep = df_prep[
+          df_prep["txn_date_norm"].notna()
+          & (df_prep["card_clean"].str.len() > 0)
+          & df_prep["amount_norm"].notna()
+        ].copy()
+        if df_prep.empty:
+          print(f"[Seylan Test bank] {save_path.name}: SKIPPED - no valid rows after cleaning.")
+          continue
+
+        df_prep["amount_norm"] = df_prep["amount_norm"].fillna(0).round(2)
+        df_prep["match_key"] = (
+          df_prep["txn_date_norm"].fillna("") + "|" +
+          df_prep["card_norm"].fillna("") + "|" +
+          df_prep["amount_norm"].astype(str)
+        )
+        df_prep["source_file"] = save_path.name
+        original_cols = [c for c in df_prep.columns if c not in
+                         ["match_key", "txn_date_norm", "card_norm", "card_clean", "amount_norm", "source_file", "raw_json"]]
+        df_prep["raw_json"] = [
+          json.dumps({c: str(rec.get(c, "")) for c in original_cols}, ensure_ascii=False)
+          for rec in df_prep[original_cols].to_dict("records")
+        ]
+        seylan_test_bank_frames.append(df_prep.copy())
+        continue
+
       # ✅ Seylan Justpay
       if ch == "ipg" and bk == "seylan_justpay":
         b = prep_bank_seylan_justpay(df, source_file=save_path.name)
@@ -3258,6 +3444,12 @@ def reconcile():
       # ✅ Seylan MPGS 288 (GMV IPG)
       if ch == "ipg" and bk == "seylan_mpgs_288":
         b = prep_bank_seylan_mpgs_288(df, source_file=save_path.name)
+        bank_frames.append(_as_hnb_cs_bank_df(b))
+        continue
+
+      # ✅ Sampath (GMV IPG)
+      if ch == "ipg" and bk == "sampath":
+        b = prep_bank_sampath(df, source_file=save_path.name)
         bank_frames.append(_as_hnb_cs_bank_df(b))
         continue
 
@@ -3342,10 +3534,14 @@ def reconcile():
           carried_forward_by_mid_amt[key].append(int(cf_row["_carried_id"]))
 
         # Mark carried forward items (include TRANSACTION_DATE for month/year export)
-        cf_for_merge = carried_forward_df[["MID", "MERCHANT_NAME", "PORTAL_AMOUNT", "CARRIED_FORWARD", "CARRIED_FROM"]].copy()
-        # Set TRANSACTION_DATE from user-selected month/year for carried forward items
-        if hnb_monthly_txn_date:
-          cf_for_merge["TRANSACTION_DATE"] = hnb_monthly_txn_date
+        cf_for_merge = carried_forward_df[["MID", "MERCHANT_NAME", "PORTAL_AMOUNT", "CARRIED_FORWARD", "CARRIED_FROM", "TRANSACTION_DATE"]].copy()
+        # ✅ Keep the ORIGINAL month the item first appeared in — do NOT relabel it to the
+        # new upload month. Fall back to the upload month only if the original is missing.
+        cf_for_merge["TRANSACTION_DATE"] = cf_for_merge["TRANSACTION_DATE"].apply(
+          lambda v: str(v)[:10]
+          if (v is not None and str(v).strip() and str(v).strip().lower() != "nan")
+          else (hnb_monthly_txn_date or None)
+        )
 
         if combined_portal.empty:
           combined_portal = cf_for_merge.copy()
@@ -4877,6 +5073,236 @@ def reconcile():
     return redirect(url_for(
       "home",
       msg=f"HNB IPG GMV reconciliation complete. Portal={stats.get('new_portal', 0)} Bank={stats.get('new_bank', 0)} Matched={stats.get('matched', 0)} Unreconciled Portal={stats.get('unreconciled_portal', 0)} Unreconciled Bank={stats.get('unreconciled_bank', 0)} Revenue={stats.get('total_revenue', 0)}"
+    ))
+
+  # -----------------------------
+  # ✅ SEYLAN TEST (GMV) reconciliation — 1 portal vs many bank files
+  # -----------------------------
+  if ch == "ipg" and bk == "seylan_test":
+    from collections import deque
+    BANK_LABEL = "Seylan - Total"
+    portal_cols = ["match_key", "txn_date_norm", "card_norm", "card_clean", "amount_norm", "gateway_raw", "source_file", "raw_json"]
+    bank_cols = ["match_key", "txn_date_norm", "card_norm", "card_clean", "amount_norm", "source_file", "raw_json"]
+
+    new_portal = pd.concat(seylan_test_portal_frames, ignore_index=True) if seylan_test_portal_frames else pd.DataFrame(columns=portal_cols)
+    new_bank = pd.concat(seylan_test_bank_frames, ignore_index=True) if seylan_test_bank_frames else pd.DataFrame(columns=bank_cols)
+
+    out_path = output_xlsx_path(user_id, ch, bk)
+    print(f"[Seylan Test] Portal frames: {len(seylan_test_portal_frames)}, Bank frames: {len(seylan_test_bank_frames)}")
+    print(f"[Seylan Test] Portal rows: {len(new_portal)}, Bank rows: {len(new_bank)}")
+
+    conn = db.connect()
+    try:
+      started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+      cur = conn.execute(
+        "INSERT INTO recon_runs(user_id, channel, bank, started_at, portal_files_json, bank_files_json) VALUES(?,?,?,?,?,?)",
+        (int(user_id), ch, bk, started_at, json.dumps(saved_portal_files), json.dumps(saved_bank_files))
+      )
+      run_id = int(cur.lastrowid)
+      pt, bt = db.ensure_mode_tables(conn, ch, bk)
+
+      now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+      portal_recs = new_portal.to_dict("records") if not new_portal.empty else []
+      bank_recs = new_bank.to_dict("records") if not new_bank.empty else []
+
+      matched_portal_mask = [False] * len(portal_recs)
+      matched_bank_mask = [False] * len(bank_recs)
+      matched_pairs = []
+
+      # ---- PASS 1: 1-to-1 match on date|card(first4+last1)|amount ----
+      bank_buckets = defaultdict(deque)
+      for i, b in enumerate(bank_recs):
+        mk = str(b.get("match_key", "")).strip()
+        if mk:
+          bank_buckets[mk].append(i)
+      for pi, p in enumerate(portal_recs):
+        mk = str(p.get("match_key", "")).strip()
+        if not mk:
+          continue
+        dq = bank_buckets.get(mk)
+        if dq:
+          bi = dq.popleft()
+          matched_portal_mask[pi] = True
+          matched_bank_mask[bi] = True
+          matched_pairs.append((pi, bi))
+
+      # ---- PASS 2: placeholder card numbers (e.g. "0******0" -> only zeros after
+      #             cleaning). Ignore the card and match on date|amount only,
+      #             whenever EITHER side has a placeholder card. ----
+      def _card_ignored(rec):
+        cc = str(rec.get("card_clean", "") or "")
+        return cc == "" or set(cc) <= {"0"}
+
+      da_bank = defaultdict(list)
+      for bi, b in enumerate(bank_recs):
+        if matched_bank_mask[bi]:
+          continue
+        da = f"{b.get('txn_date_norm', '')}|{b.get('amount_norm', '')}"
+        da_bank[da].append(bi)
+      for pi, p in enumerate(portal_recs):
+        if matched_portal_mask[pi]:
+          continue
+        da = f"{p.get('txn_date_norm', '')}|{p.get('amount_norm', '')}"
+        cand = da_bank.get(da)
+        if not cand:
+          continue
+        p_ignored = _card_ignored(p)
+        for bi in cand:
+          if matched_bank_mask[bi]:
+            continue
+          if p_ignored or _card_ignored(bank_recs[bi]):
+            matched_portal_mask[pi] = True
+            matched_bank_mask[bi] = True
+            matched_pairs.append((pi, bi))
+            break
+
+      def _norm_date(rec):
+        _td = str(rec.get("txn_date_norm", "") or "").strip()
+        return None if (not _td or _td.lower() in ("nat", "none", "null", "nan")) else _td
+
+      # ---- Reconciled (matched) inserts ----
+      rp_rows, rb_rows = [], []
+      for pi, bi in matched_pairs:
+        p, b = portal_recs[pi], bank_recs[bi]
+        txn_date = _norm_date(p)
+        rp_rows.append((
+          int(user_id), int(run_id), ch, BANK_LABEL, str(p.get("match_key", "")),
+          "", "", str(p.get("card_norm", "")), "", "",
+          float(p.get("amount_norm", 0) or 0), BANK_LABEL, txn_date,
+          str(p.get("source_file", "")), "", str(p.get("raw_json", "{}")), now_ts, None
+        ))
+        rb_rows.append((
+          int(user_id), int(run_id), ch, BANK_LABEL, str(b.get("match_key", "")),
+          "", "", str(b.get("card_norm", "")), "", "",
+          float(b.get("amount_norm", 0) or 0), txn_date, str(b.get("source_file", "")),
+          "", str(b.get("raw_json", "{}")), now_ts, None
+        ))
+      if rp_rows:
+        conn.executemany(
+          """INSERT INTO reconciled_portal(
+            user_id, run_id, channel, bank, match_key, mid, tid,
+            card_raw, card_first4, card_last4, amount, gateway, transaction_date, source_file, raw_cols, raw_json, reconciled_at, revenue
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rp_rows
+        )
+      if rb_rows:
+        conn.executemany(
+          """INSERT INTO reconciled_bank(
+            user_id, run_id, channel, bank, match_key, merchantid, tid,
+            card_masked, card_first4, card_last4, amount, transaction_date, source_file, raw_cols, raw_json, reconciled_at, revenue
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rb_rows
+        )
+
+      # ---- Unreconciled portal ----
+      unmatched_portal_idx = [i for i, m in enumerate(matched_portal_mask) if not m]
+      unmatched_bank_idx = [i for i, m in enumerate(matched_bank_mask) if not m]
+      unrecon_portal = new_portal.iloc[unmatched_portal_idx].copy() if unmatched_portal_idx else new_portal.iloc[0:0].copy()
+      unrecon_bank = new_bank.iloc[unmatched_bank_idx].copy() if unmatched_bank_idx else new_bank.iloc[0:0].copy()
+
+      op_open, op_glob = [], []
+      for i in unmatched_portal_idx:
+        r = portal_recs[i]
+        raw_json_str = str(r.get("raw_json", "{}"))
+        txn_date = _norm_date(r)
+        op_open.append((
+          int(user_id), int(run_id), str(r.get("match_key", "")),
+          "", "", str(r.get("card_norm", "")), "", "",
+          float(r.get("amount_norm", 0) or 0), str(r.get("source_file", "")),
+          BANK_LABEL, raw_json_str, now_ts
+        ))
+        op_glob.append((
+          int(user_id), ch, BANK_LABEL, pt, int(run_id), str(r.get("match_key", "")),
+          "", "", str(r.get("card_norm", "")), "", "",
+          float(r.get("amount_norm", 0) or 0), BANK_LABEL, txn_date, str(r.get("source_file", "")),
+          "", raw_json_str, now_ts
+        ))
+      if op_open:
+        conn.executemany(
+          f"""INSERT INTO {pt}(
+            user_id, run_id, match_key, mid, tid,
+            card_raw, card_first4, card_last4, amount, source_file, raw_cols, raw_json, inserted_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", op_open
+        )
+        conn.executemany(
+          """INSERT INTO unreconciled_portal(
+            user_id, channel, bank, open_table, run_id, match_key, mid, tid,
+            card_raw, card_first4, card_last4, amount, gateway, transaction_date, source_file, raw_cols, raw_json, inserted_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", op_glob
+        )
+
+      # ---- Unreconciled bank ----
+      ob_open, ob_glob = [], []
+      for i in unmatched_bank_idx:
+        r = bank_recs[i]
+        raw_json_str = str(r.get("raw_json", "{}"))
+        txn_date = _norm_date(r)
+        ob_open.append((
+          int(user_id), int(run_id), str(r.get("match_key", "")),
+          "", "", str(r.get("card_norm", "")), "", "",
+          float(r.get("amount_norm", 0) or 0), str(r.get("source_file", "")),
+          BANK_LABEL, raw_json_str, now_ts
+        ))
+        ob_glob.append((
+          int(user_id), ch, BANK_LABEL, bt, int(run_id), str(r.get("match_key", "")),
+          "", "", str(r.get("card_norm", "")), "", "",
+          float(r.get("amount_norm", 0) or 0), txn_date, str(r.get("source_file", "")),
+          "", raw_json_str, now_ts, None
+        ))
+      if ob_open:
+        conn.executemany(
+          f"""INSERT INTO {bt}(
+            user_id, run_id, match_key, merchantid, tid,
+            card_masked, card_first4, card_last4, amount, source_file, raw_cols, raw_json, inserted_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", ob_open
+        )
+        conn.executemany(
+          """INSERT INTO unreconciled_bank(
+            user_id, channel, bank, open_table, run_id, match_key, merchantid, tid,
+            card_masked, card_first4, card_last4, amount, transaction_date, source_file, raw_cols, raw_json, inserted_at, revenue
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", ob_glob
+        )
+
+      stats = {
+        "new_portal": len(new_portal),
+        "new_bank": len(new_bank),
+        "matched": len(matched_pairs),
+        "unreconciled_portal": len(unrecon_portal),
+        "unreconciled_bank": len(unrecon_bank),
+      }
+      conn.execute(
+        "UPDATE recon_runs SET finished_at=?, stats_json=? WHERE id=? AND user_id=?",
+        (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), json.dumps(stats), int(run_id), int(user_id))
+      )
+      conn.commit()
+
+      # Export unreconciled raw rows to Excel (all original columns)
+      with pd.ExcelWriter(str(out_path), engine="openpyxl") as writer:
+        sheets_written = False
+        if not unrecon_portal.empty:
+          unrecon_portal.to_excel(writer, sheet_name="Portal Not in Bank", index=False)
+          sheets_written = True
+        if not unrecon_bank.empty:
+          unrecon_bank.to_excel(writer, sheet_name="Bank Not in Portal", index=False)
+          sheets_written = True
+        if not sheets_written:
+          pd.DataFrame({"Message": ["All transactions reconciled successfully!"]}).to_excel(writer, sheet_name="Info", index=False)
+
+    except Exception as _seylan_err:
+      conn.rollback()
+      return _reconciliation_error_response(_seylan_err, label="Seylan Test reconciliation")
+    finally:
+      conn.close()
+
+    db.set_meta(db.last_run_key(ch, bk), datetime.now().strftime("%Y-%m-%d %H:%M:%S"), user_id=user_id)
+
+    if stats.get("new_portal", 0) == 0:
+      return redirect(url_for(
+        "home",
+        msg=f"WARNING: No Seylan/Google portal rows found. Check the portal Gateway column. Bank={stats.get('new_bank', 0)} rows loaded."
+      ))
+
+    return redirect(url_for(
+      "home",
+      msg=f"Seylan Test reconciliation complete. Portal={stats.get('new_portal', 0)} Bank={stats.get('new_bank', 0)} Matched={stats.get('matched', 0)} Unreconciled Portal={stats.get('unreconciled_portal', 0)} Unreconciled Bank={stats.get('unreconciled_bank', 0)}"
     ))
 
   # -----------------------------
@@ -6786,6 +7212,13 @@ def download():
       return redirect(url_for("home", msg="No output yet. Please run HNB IPG GMV reconciliation first."))
     return send_file(out_path, as_attachment=True, download_name=f"unreconciled_{ch}_{bk}.xlsx")
 
+  # ✅ Seylan Test already generates the Excel during reconciliation - just serve it
+  if metric == "gmv" and ch == "ipg" and bk == "seylan_test":
+    out_path = output_xlsx_path(user_id, ch, bk)
+    if not out_path.exists():
+      return redirect(url_for("home", msg="No output yet. Please run Seylan Test reconciliation first."))
+    return send_file(out_path, as_attachment=True, download_name=f"unreconciled_{ch}_{bk}.xlsx")
+
   out_path = output_xlsx_path(user_id, ch, bk)
 
   conn = db.connect()
@@ -7123,6 +7556,7 @@ REPORT_BANK_LABELS = {
   "seylan_mpgs_251": "Seylan MPGS 251",
   "seylan_mpgs_313": "Seylan MPGS 313",
   "seylan_mpgs_326": "Seylan MPGS 326",
+  "sampath": "Sampath",
   "hnb_usd_usd": "HNB USD-USD",
   "seylan_mpgs_revenue": "Seylan",
   "hnb_revenue": "HNB",
@@ -7213,6 +7647,10 @@ def report():
         elif bank_filter == "hnb_revenue" and not type_filter:
           parts.append("(`type`='gmv' OR `type` IS NULL OR `type`='')")
           parts.append("revenue IS NOT NULL")
+      elif bank_filter == "seylan_test":
+        parts.append("bank='Seylan - Total'")
+        if not channel_filter:
+          parts.append("channel='ipg'")
       else:
         parts.append(f"bank='{bank_filter}'")
     if type_filter:
