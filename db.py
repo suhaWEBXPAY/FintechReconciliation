@@ -20,21 +20,19 @@ ALLOWED_CHANNELS = {"pos", "ipg"}
 ALLOWED_BANKS = {"dfcc", "hnb", "hnb_monthly",
                  "hnb_ipg_gmv",  # HNB IPG GMV: auto-splits into SLT/LKR/USD
                  "seylan_test",  # Seylan Test: 1 portal vs many bank files, Seylan/Google gateways
-                 "seylan_justpay", "seylan_mpgs_288", "seylan_mpgs_250", "seylan_mpgs_251",
-                 "seylan_mpgs_313", "seylan_mpgs_326",
+                 "seylan_justpay",
                  "sampath",  # Sampath IPG GMV: date + amount matching
                  "commercial", "ntb", "hnb_usd_usd",
                  "seylan_mpgs_revenue", "hnb_revenue"}  # hnb_revenue: HNB revenue calculation
 
 POS_BANKS = {"dfcc", "hnb", "hnb_monthly"}
 # IPG GMV + IPG Revenue
-# GMV: hnb_ipg_gmv (auto-splits into SLT/LKR/USD), commercial, ntb, seylan_justpay, seylan_mpgs_*
+# GMV: hnb_ipg_gmv (auto-splits into SLT/LKR/USD), commercial, ntb, seylan_test, seylan_justpay
 # Revenue: hnb_usd_usd, commercial, seylan_justpay, seylan_revenue
 IPG_BANKS = {"hnb_ipg_gmv",  # HNB: auto-splits into SLT/LKR/USD
              "seylan_test",  # Seylan Test (GMV): Seylan/Google gateways, multi bank files
              "commercial", "ntb",
-             "seylan_justpay", "seylan_mpgs_288", "seylan_mpgs_250", "seylan_mpgs_251",
-             "seylan_mpgs_313", "seylan_mpgs_326",
+             "seylan_justpay",
              "sampath",  # Sampath IPG GMV: date + amount matching
              "hnb_usd_usd", "seylan_mpgs_revenue", "hnb_revenue"}
 

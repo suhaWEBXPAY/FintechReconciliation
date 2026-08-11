@@ -53,18 +53,8 @@ from recon_engine import (
   prep_bank_seylan_justpay,
   prep_portal_seylan_ipg_generic,
   prep_bank_seylan_ipg_generic,
-  prep_portal_seylan_mpgs_288,
-  prep_bank_seylan_mpgs_288,
   prep_portal_sampath,
   prep_bank_sampath,
-  prep_portal_seylan_mpgs_250,
-  prep_bank_seylan_mpgs_250,
-  prep_portal_seylan_mpgs_251,
-  prep_bank_seylan_mpgs_251,
-  prep_portal_seylan_mpgs_313,
-  prep_bank_seylan_mpgs_313,
-  prep_portal_seylan_mpgs_326,
-  prep_bank_seylan_mpgs_326,
 
      # ✅NTB
   prep_portal_ntb_ipg,
@@ -328,6 +318,116 @@ def _gateway_to_mpgs_bank(gateway: str, merchant: str = "") -> list:
 
   return banks
 
+
+SEYLAN_TEST_DISPLAY_NAME = "Seylan - Total"
+SEYLAN_TEST_LEGACY_BANK_LABEL = "Seylan - Total"
+SEYLAN_TEST_BANK_LABELS = (SEYLAN_TEST_DISPLAY_NAME, SEYLAN_TEST_LEGACY_BANK_LABEL)
+
+
+def _seylan_test_bank_sql(column_name: str = "bank") -> str:
+  quoted = ", ".join("'" + str(v).replace("'", "''") + "'" for v in SEYLAN_TEST_BANK_LABELS)
+  return f"{column_name} IN ({quoted})"
+
+
+def _match_seylan_test_records(portal_records: list, bank_records: list):
+  """Return one-to-one matches and the remaining row indexes."""
+  from collections import deque
+
+  matched_portal = set()
+  matched_bank = set()
+  pairs = []
+
+  # Primary match: transaction date + normalized card + amount.
+  bank_by_key = defaultdict(deque)
+  for bi, record in enumerate(bank_records):
+    key = str(record.get("match_key", "") or "").strip()
+    if key:
+      bank_by_key[key].append(bi)
+  for pi, record in enumerate(portal_records):
+    key = str(record.get("match_key", "") or "").strip()
+    bucket = bank_by_key.get(key) if key else None
+    if bucket:
+      bi = bucket.popleft()
+      matched_portal.add(pi)
+      matched_bank.add(bi)
+      pairs.append((pi, bi))
+
+  # Fallback for exports whose card is only a zero placeholder: date + amount.
+  def _card_ignored(record):
+    card = str(record.get("card_clean", "") or "").strip()
+    return card == "" or set(card) <= {"0"}
+
+  bank_by_date_amount = defaultdict(list)
+  for bi, record in enumerate(bank_records):
+    if bi not in matched_bank:
+      key = f"{record.get('txn_date_norm', '')}|{record.get('amount_norm', '')}"
+      bank_by_date_amount[key].append(bi)
+
+  for pi, record in enumerate(portal_records):
+    if pi in matched_portal:
+      continue
+    key = f"{record.get('txn_date_norm', '')}|{record.get('amount_norm', '')}"
+    for bi in bank_by_date_amount.get(key, []):
+      if bi in matched_bank:
+        continue
+      if _card_ignored(record) or _card_ignored(bank_records[bi]):
+        matched_portal.add(pi)
+        matched_bank.add(bi)
+        pairs.append((pi, bi))
+        break
+
+  unmatched_portal = [i for i in range(len(portal_records)) if i not in matched_portal]
+  unmatched_bank = [i for i in range(len(bank_records)) if i not in matched_bank]
+  return pairs, unmatched_portal, unmatched_bank
+
+
+def _seylan_test_record_identity(record):
+  raw = str(record.get("raw_json", "") or "").strip()
+  if raw:
+    try:
+      raw = json.dumps(json.loads(raw), sort_keys=True, ensure_ascii=False)
+    except Exception:
+      pass
+  return (str(record.get("match_key", "") or "").strip(), raw)
+
+
+def _dedupe_seylan_test_new_records(new_records: list, open_records: list):
+  """Remove only occurrences already represented in the current open balance."""
+  from collections import Counter
+
+  existing = Counter(_seylan_test_record_identity(record) for record in open_records)
+  kept = []
+  ignored = 0
+  for record in new_records:
+    identity = _seylan_test_record_identity(record)
+    if existing[identity] > 0:
+      existing[identity] -= 1
+      ignored += 1
+    else:
+      kept.append(record)
+  return kept, ignored
+
+
+def _consolidate_seylan_test_open_records(open_records: list):
+  """Collapse repeated report uploads while retaining true within-report duplicates."""
+  grouped = defaultdict(list)
+  for record in open_records:
+    grouped[_seylan_test_record_identity(record)].append(record)
+
+  kept = []
+  repeated = []
+  for records in grouped.values():
+    per_upload_counts = defaultdict(int)
+    for record in records:
+      upload = record.get("run_id")
+      if upload is None:
+        upload = f"source:{record.get('source_file', '')}"
+      per_upload_counts[upload] += 1
+    keep_count = max(per_upload_counts.values(), default=0)
+    kept.extend(records[:keep_count])
+    repeated.extend(records[keep_count:])
+  return kept, repeated
+
 def _save_revenue_rows_to_portals(conn, user_id: int, run_id: int, channel: str, bank: str, matched_rows, excluded_rows) -> None:
   """Update revenue on existing GMV rows in reconciled_portal.
   For Seylan MPGS: finds matching GMV row by MPGS_BANK + date + card + amount and updates revenue.
@@ -405,6 +505,55 @@ def output_xlsx_path(user_id: int, channel: str, bank: str) -> Path:
 def output_revenue_xlsx_path(user_id: int, channel: str, bank: str) -> Path:
   ch, bk = db.validate_mode(channel, bank)
   return APP_DIR / f"revenue_user_{int(user_id)}_{ch}_{bk}.xlsx"
+
+
+def _sync_seylan_test_unreconciled(conn, user_id: int, portal_table: str, bank_table: str) -> dict:
+  """Make this mode's dashboard rows exactly mirror its mode-specific open tables."""
+  channel = "ipg"
+  bank_label = SEYLAN_TEST_DISPLAY_NAME
+
+  # Rebuild only this mode's GMV rows; every other bank/mode remains untouched.
+  conn.execute(
+    f"DELETE FROM unreconciled_portal WHERE user_id=? AND channel=? AND {_seylan_test_bank_sql()} AND `type`='gmv'",
+    (int(user_id), channel)
+  )
+  conn.execute(
+    f"DELETE FROM unreconciled_bank WHERE user_id=? AND channel=? AND {_seylan_test_bank_sql()} AND `type`='gmv'",
+    (int(user_id), channel)
+  )
+
+  conn.execute(
+    f"""INSERT INTO unreconciled_portal(
+          user_id, channel, bank, open_table, run_id, match_key, mid, tid,
+          card_raw, card_first4, card_last4, amount, gateway, source_file,
+          raw_cols, raw_json, transaction_date, inserted_at, `type`
+        )
+        SELECT user_id, ?, ?, ?, run_id, match_key, mid, tid,
+               card_raw, card_first4, card_last4, amount, ?, source_file,
+               raw_cols, raw_json, transaction_date, inserted_at, 'gmv'
+        FROM {portal_table} WHERE user_id=?""",
+    (channel, bank_label, portal_table, bank_label, int(user_id))
+  )
+  conn.execute(
+    f"""INSERT INTO unreconciled_bank(
+          user_id, channel, bank, open_table, run_id, match_key, merchantid, tid,
+          card_masked, card_first4, card_last4, amount, source_file, raw_cols,
+          raw_json, transaction_date, inserted_at, `type`
+        )
+        SELECT user_id, ?, ?, ?, run_id, match_key, merchantid, tid,
+               card_masked, card_first4, card_last4, amount, source_file, raw_cols,
+               raw_json, transaction_date, inserted_at, 'gmv'
+        FROM {bank_table} WHERE user_id=?""",
+    (channel, bank_label, bank_table, int(user_id))
+  )
+
+  portal_count = int(conn.execute(
+    f"SELECT COUNT(*) AS c FROM {portal_table} WHERE user_id=?", (int(user_id),)
+  ).fetchone()["c"] or 0)
+  bank_count = int(conn.execute(
+    f"SELECT COUNT(*) AS c FROM {bank_table} WHERE user_id=?", (int(user_id),)
+  ).fetchone()["c"] or 0)
+  return {"open_portal": portal_count, "open_bank": bank_count}
 
 # ✅ NEW: HNB POS summary outputs (2 files)
 def output_hnb_mismatch_path(user_id: int) -> Path:
@@ -958,16 +1107,11 @@ def dashboard():
     "hnb": "HNB",
     # IPG GMV
     "hnb_ipg_gmv": "HNB",  # Auto-splits into SLT/LKR/USD
-    "seylan_test": "Seylan - Total",  # stored in DB as bank='Seylan - Total'
+    "seylan_test": "Seylan Test",
     "commercial": "Commercial Bank",
     "ntb": "NTB",
     "seylan_justpay": "Seylan • JustPay",
-    "seylan_mpgs_288": "Seylan MPGS 288",
-    "seylan_mpgs_250": "Seylan MPGS 250",
-    "seylan_mpgs_251": "Seylan MPGS 251",
-    "seylan_mpgs_313": "Seylan MPGS 313",
-    "seylan_mpgs_326": "Seylan MPGS 326",
-    "sampath": "Sampath",
+    "sampath": "Sampath Paycrop - Lanka QR",
     # IPG Revenue
     "hnb_usd_usd": "HNB USD-USD",
     "commercial_revenue": "Commercial Bank Revenue",
@@ -1052,8 +1196,7 @@ def dashboard():
         where_unreconciled += _hnb_base + _hnb_type
         where_dates += _hnb_base
       elif bank_filter == "seylan_test":
-        # Seylan Test stores all rows under bank='Seylan - Total'
-        _seylan_base = " AND bank='Seylan - Total' AND channel='ipg'"
+        _seylan_base = f" AND {_seylan_test_bank_sql()} AND channel='ipg'"
         where_reconciled += _seylan_base
         where_unreconciled += _seylan_base
         where_dates += _seylan_base
@@ -1189,7 +1332,7 @@ def dashboard():
         else:
           table_where_base += " AND type='revenue'"
       elif bank_filter == "seylan_test":
-        table_where_base += " AND bank='Seylan - Total' AND channel='ipg'"
+        table_where_base += f" AND {_seylan_test_bank_sql()} AND channel='ipg'"
       else:
         table_where_base += f" AND bank='{bank_filter}'"
 
@@ -1457,7 +1600,7 @@ def dashboard():
         if bank_filter in ("hnb_ipg_gmv", "hnb_revenue"):
           age_where += " AND UPPER(bank) LIKE 'HNB %' AND channel='ipg'"
         elif bank_filter == "seylan_test":
-          age_where += " AND bank='Seylan - Total' AND channel='ipg'"
+          age_where += f" AND {_seylan_test_bank_sql()} AND channel='ipg'"
         else:
           age_where += f" AND bank='{bank_filter}'"
       if date_from and date_to:
@@ -2662,7 +2805,7 @@ def reset():
       )
       for tbl in ("reconciled_portal", "reconciled_bank", "unreconciled_portal", "unreconciled_bank"):
         conn.execute(
-          f"DELETE FROM {tbl} WHERE user_id=? AND channel=? AND bank='Seylan - Total'",
+          f"DELETE FROM {tbl} WHERE user_id=? AND channel=? AND {_seylan_test_bank_sql()}",
           (int(user_id), ch)
         )
       conn.commit()
@@ -2738,6 +2881,14 @@ def reconcile():
   channel = (request.form.get("channel") or "").strip().lower()
   bank = (request.form.get("bank") or "").strip().lower()
   metric = (request.form.get("metric") or "gmv").strip().lower()
+
+  # Reject removed/unknown modes submitted through stale pages or crafted forms.
+  if channel or bank:
+    try:
+      channel, bank = db.validate_mode(channel, bank)
+    except ValueError:
+      return redirect(url_for("home", msg="That reconciliation mode is no longer available."))
+
   session["recon_metric"] = "revenue" if metric == "revenue" else "gmv"
   if channel:
     session["recon_channel"] = channel
@@ -3003,39 +3154,9 @@ def reconcile():
       seylan_jp_portal_frames.append(p)
       continue
 
-    # ✅ Seylan MPGS 288 (GMV IPG)
-    if ch == "ipg" and bk == "seylan_mpgs_288":
-      p = prep_portal_seylan_mpgs_288(df, source_file=save_path.name)
-      portal_frames.append(_as_hnb_cs_portal_df(p))
-      continue
-
     # ✅ Sampath (GMV IPG)
     if ch == "ipg" and bk == "sampath":
       p = prep_portal_sampath(df, source_file=save_path.name)
-      portal_frames.append(_as_hnb_cs_portal_df(p))
-      continue
-
-    # ✅ Seylan MPGS 250 (GMV IPG)
-    if ch == "ipg" and bk == "seylan_mpgs_250":
-      p = prep_portal_seylan_mpgs_250(df, source_file=save_path.name)
-      portal_frames.append(_as_hnb_cs_portal_df(p))
-      continue
-
-    # ✅ Seylan MPGS 251 (GMV IPG)
-    if ch == "ipg" and bk == "seylan_mpgs_251":
-      p = prep_portal_seylan_mpgs_251(df, source_file=save_path.name)
-      portal_frames.append(_as_hnb_cs_portal_df(p))
-      continue
-
-    # ✅ Seylan MPGS 313 (GMV IPG)
-    if ch == "ipg" and bk == "seylan_mpgs_313":
-      p = prep_portal_seylan_mpgs_313(df, source_file=save_path.name)
-      portal_frames.append(_as_hnb_cs_portal_df(p))
-      continue
-
-    # ✅ Seylan MPGS 326 (GMV IPG)
-    if ch == "ipg" and bk == "seylan_mpgs_326":
-      p = prep_portal_seylan_mpgs_326(df, source_file=save_path.name)
       portal_frames.append(_as_hnb_cs_portal_df(p))
       continue
 
@@ -3441,39 +3562,9 @@ def reconcile():
         seylan_jp_bank_frames.append(b)
         continue
 
-      # ✅ Seylan MPGS 288 (GMV IPG)
-      if ch == "ipg" and bk == "seylan_mpgs_288":
-        b = prep_bank_seylan_mpgs_288(df, source_file=save_path.name)
-        bank_frames.append(_as_hnb_cs_bank_df(b))
-        continue
-
       # ✅ Sampath (GMV IPG)
       if ch == "ipg" and bk == "sampath":
         b = prep_bank_sampath(df, source_file=save_path.name)
-        bank_frames.append(_as_hnb_cs_bank_df(b))
-        continue
-
-      # ✅ Seylan MPGS 250 (GMV IPG)
-      if ch == "ipg" and bk == "seylan_mpgs_250":
-        b = prep_bank_seylan_mpgs_250(df, source_file=save_path.name)
-        bank_frames.append(_as_hnb_cs_bank_df(b))
-        continue
-
-      # ✅ Seylan MPGS 251 (GMV IPG)
-      if ch == "ipg" and bk == "seylan_mpgs_251":
-        b = prep_bank_seylan_mpgs_251(df, source_file=save_path.name)
-        bank_frames.append(_as_hnb_cs_bank_df(b))
-        continue
-
-      # ✅ Seylan MPGS 313 (GMV IPG)
-      if ch == "ipg" and bk == "seylan_mpgs_313":
-        b = prep_bank_seylan_mpgs_313(df, source_file=save_path.name)
-        bank_frames.append(_as_hnb_cs_bank_df(b))
-        continue
-
-      # ✅ Seylan MPGS 326 (GMV IPG)
-      if ch == "ipg" and bk == "seylan_mpgs_326":
-        b = prep_bank_seylan_mpgs_326(df, source_file=save_path.name)
         bank_frames.append(_as_hnb_cs_bank_df(b))
         continue
 
@@ -5079,8 +5170,7 @@ def reconcile():
   # ✅ SEYLAN TEST (GMV) reconciliation — 1 portal vs many bank files
   # -----------------------------
   if ch == "ipg" and bk == "seylan_test":
-    from collections import deque
-    BANK_LABEL = "Seylan - Total"
+    BANK_LABEL = SEYLAN_TEST_DISPLAY_NAME
     portal_cols = ["match_key", "txn_date_norm", "card_norm", "card_clean", "amount_norm", "gateway_raw", "source_file", "raw_json"]
     bank_cols = ["match_key", "txn_date_norm", "card_norm", "card_clean", "amount_norm", "source_file", "raw_json"]
 
@@ -5105,65 +5195,186 @@ def reconcile():
       portal_recs = new_portal.to_dict("records") if not new_portal.empty else []
       bank_recs = new_bank.to_dict("records") if not new_bank.empty else []
 
+      # Load the previous open balance. These rows must be reconsidered whenever
+      # the opposite side is uploaded on a later run.
+      old_portal_rows = conn.execute(
+        f"""SELECT id, run_id, match_key, mid, tid, card_raw, card_first4,
+                   card_last4, amount, source_file, raw_cols, raw_json,
+                   transaction_date, inserted_at
+            FROM {pt} WHERE user_id=? ORDER BY id""",
+        (int(user_id),)
+      ).fetchall()
+      old_bank_rows = conn.execute(
+        f"""SELECT id, run_id, match_key, merchantid, tid, card_masked,
+                   card_first4, card_last4, amount, source_file, raw_cols,
+                   raw_json, transaction_date, inserted_at
+            FROM {bt} WHERE user_id=? ORDER BY id""",
+        (int(user_id),)
+      ).fetchall()
+
+      def _old_record(row, card_field):
+        record = dict(row)
+        parts = str(record.get("match_key", "") or "").split("|")
+        card = str(record.get(card_field, "") or (parts[1] if len(parts) > 1 else ""))
+        txn_date = str(record.get("transaction_date", "") or (parts[0] if parts else ""))
+        record.update({
+          "txn_date_norm": txn_date,
+          "card_norm": card,
+          "card_clean": "".join(ch for ch in card if ch.isdigit()),
+          "amount_norm": float(record.get("amount", 0) or 0),
+          "_open_id": int(record["id"]),
+        })
+        return record
+
+      old_portal_recs = [_old_record(row, "card_raw") for row in old_portal_rows]
+      old_bank_recs = [_old_record(row, "card_masked") for row in old_bank_rows]
+
+      # Repair counts inflated by the earlier behavior. For identical rows
+      # uploaded in several runs, retain the largest multiplicity from any one
+      # upload (so real duplicate transactions within a report are preserved).
+      old_portal_recs, repeated_old_portal = _consolidate_seylan_test_open_records(
+        old_portal_recs
+      )
+      old_bank_recs, repeated_old_bank = _consolidate_seylan_test_open_records(
+        old_bank_recs
+      )
+
+      # Cumulative/repeated reports often contain a row already present in the
+      # open balance. Treat the upload and stored row as the same occurrence so
+      # rerunning a report cannot inflate the current unresolved count.
+      portal_recs, repeated_portal_rows = _dedupe_seylan_test_new_records(
+        portal_recs, old_portal_recs
+      )
+      bank_recs, repeated_bank_rows = _dedupe_seylan_test_new_records(
+        bank_recs, old_bank_recs
+      )
       matched_portal_mask = [False] * len(portal_recs)
       matched_bank_mask = [False] * len(bank_recs)
-      matched_pairs = []
 
-      # ---- PASS 1: 1-to-1 match on date|card(first4+last1)|amount ----
-      bank_buckets = defaultdict(deque)
-      for i, b in enumerate(bank_recs):
-        mk = str(b.get("match_key", "")).strip()
-        if mk:
-          bank_buckets[mk].append(i)
-      for pi, p in enumerate(portal_recs):
-        mk = str(p.get("match_key", "")).strip()
-        if not mk:
-          continue
-        dq = bank_buckets.get(mk)
-        if dq:
-          bi = dq.popleft()
-          matched_portal_mask[pi] = True
-          matched_bank_mask[bi] = True
-          matched_pairs.append((pi, bi))
+      # 1) Current portal against current bank.
+      current_pairs, remaining_portal_idx, remaining_bank_idx = _match_seylan_test_records(
+        portal_recs, bank_recs
+      )
+      for pi, bi in current_pairs:
+        matched_portal_mask[pi] = True
+        matched_bank_mask[bi] = True
 
-      # ---- PASS 2: placeholder card numbers (e.g. "0******0" -> only zeros after
-      #             cleaning). Ignore the card and match on date|amount only,
-      #             whenever EITHER side has a placeholder card. ----
-      def _card_ignored(rec):
-        cc = str(rec.get("card_clean", "") or "")
-        return cc == "" or set(cc) <= {"0"}
+      # 2) Still-unmatched current portal against the previous open bank balance.
+      remaining_portal_recs = [portal_recs[i] for i in remaining_portal_idx]
+      portal_old_bank_pairs, _, remaining_old_bank_idx = _match_seylan_test_records(
+        remaining_portal_recs, old_bank_recs
+      )
+      matched_new_portal_old_bank = []
+      for local_pi, old_bi in portal_old_bank_pairs:
+        pi = remaining_portal_idx[local_pi]
+        matched_portal_mask[pi] = True
+        matched_new_portal_old_bank.append((pi, old_bank_recs[old_bi]))
 
-      da_bank = defaultdict(list)
-      for bi, b in enumerate(bank_recs):
-        if matched_bank_mask[bi]:
-          continue
-        da = f"{b.get('txn_date_norm', '')}|{b.get('amount_norm', '')}"
-        da_bank[da].append(bi)
-      for pi, p in enumerate(portal_recs):
-        if matched_portal_mask[pi]:
-          continue
-        da = f"{p.get('txn_date_norm', '')}|{p.get('amount_norm', '')}"
-        cand = da_bank.get(da)
-        if not cand:
-          continue
-        p_ignored = _card_ignored(p)
-        for bi in cand:
-          if matched_bank_mask[bi]:
-            continue
-          if p_ignored or _card_ignored(bank_recs[bi]):
-            matched_portal_mask[pi] = True
-            matched_bank_mask[bi] = True
-            matched_pairs.append((pi, bi))
-            break
+      # 3) Previous open portal balance against still-unmatched current bank.
+      remaining_bank_recs = [bank_recs[i] for i in remaining_bank_idx]
+      old_portal_bank_pairs, remaining_old_portal_idx, _ = _match_seylan_test_records(
+        old_portal_recs, remaining_bank_recs
+      )
+      matched_old_portal_new_bank = []
+      for old_pi, local_bi in old_portal_bank_pairs:
+        bi = remaining_bank_idx[local_bi]
+        matched_bank_mask[bi] = True
+        matched_old_portal_new_bank.append((old_portal_recs[old_pi], bi))
+
+      # 4) Clean up any matching portal/bank rows that both accumulated in the
+      # open balance under the old behavior.
+      remaining_old_portal = [old_portal_recs[i] for i in remaining_old_portal_idx]
+      remaining_old_bank = [old_bank_recs[i] for i in remaining_old_bank_idx]
+      old_balance_pairs, _, _ = _match_seylan_test_records(
+        remaining_old_portal, remaining_old_bank
+      )
+      matched_old_balance = [
+        (remaining_old_portal[pi], remaining_old_bank[bi])
+        for pi, bi in old_balance_pairs
+      ]
+
+      matched_record_pairs = [
+        (portal_recs[pi], bank_recs[bi]) for pi, bi in current_pairs
+      ]
+      matched_record_pairs.extend(
+        (portal_recs[pi], old_bank) for pi, old_bank in matched_new_portal_old_bank
+      )
+      matched_record_pairs.extend(
+        (old_portal, bank_recs[bi]) for old_portal, bi in matched_old_portal_new_bank
+      )
+      matched_record_pairs.extend(matched_old_balance)
+      matched_pairs = matched_record_pairs
 
       def _norm_date(rec):
         _td = str(rec.get("txn_date_norm", "") or "").strip()
         return None if (not _td or _td.lower() in ("nat", "none", "null", "nan")) else _td
 
+      # Snapshot and remove prior open rows that reconciled during this run. The
+      # snapshots preserve the existing undo behavior.
+      matched_old_portal = [p for p, _ in matched_old_portal_new_bank]
+      matched_old_portal.extend(p for p, _ in matched_old_balance)
+      matched_old_bank = [b for _, b in matched_new_portal_old_bank]
+      matched_old_bank.extend(b for _, b in matched_old_balance)
+      removed_old_portal = matched_old_portal + repeated_old_portal
+      removed_old_bank = matched_old_bank + repeated_old_bank
+
+      if removed_old_portal:
+        conn.executemany(
+          """INSERT OR REPLACE INTO recon_deleted_portal(
+               run_id, user_id, channel, bank, open_table, orig_id, match_key,
+               mid, tid, card_raw, card_first4, card_last4, amount, source_file,
+               raw_cols, raw_json, transaction_date, inserted_at
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+          [(
+            int(run_id), int(user_id), ch, BANK_LABEL, pt, int(r["_open_id"]),
+            r.get("match_key", ""), r.get("mid", ""), r.get("tid", ""),
+            r.get("card_raw", ""), r.get("card_first4", ""), r.get("card_last4", ""),
+            float(r.get("amount", 0) or 0), r.get("source_file", ""),
+            r.get("raw_cols", ""), r.get("raw_json", "{}"),
+            r.get("transaction_date"), r.get("inserted_at")
+          ) for r in removed_old_portal]
+        )
+        conn.executemany(
+          "DELETE FROM unreconciled_portal WHERE user_id=? AND channel=? AND bank=? AND open_table=? AND match_key=? AND inserted_at=? LIMIT 1",
+          [(
+            int(user_id), ch, BANK_LABEL, pt, r.get("match_key", ""), r.get("inserted_at")
+          ) for r in removed_old_portal]
+        )
+        conn.executemany(
+          f"DELETE FROM {pt} WHERE user_id=? AND id=?",
+          [(int(user_id), int(r["_open_id"])) for r in removed_old_portal]
+        )
+
+      if removed_old_bank:
+        conn.executemany(
+          """INSERT OR REPLACE INTO recon_deleted_bank(
+               run_id, user_id, channel, bank, open_table, orig_id, match_key,
+               merchantid, tid, card_masked, card_first4, card_last4, amount,
+               source_file, raw_cols, raw_json, transaction_date, inserted_at
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+          [(
+            int(run_id), int(user_id), ch, BANK_LABEL, bt, int(r["_open_id"]),
+            r.get("match_key", ""), r.get("merchantid", ""), r.get("tid", ""),
+            r.get("card_masked", ""), r.get("card_first4", ""), r.get("card_last4", ""),
+            float(r.get("amount", 0) or 0), r.get("source_file", ""),
+            r.get("raw_cols", ""), r.get("raw_json", "{}"),
+            r.get("transaction_date"), r.get("inserted_at")
+          ) for r in removed_old_bank]
+        )
+        conn.executemany(
+          "DELETE FROM unreconciled_bank WHERE user_id=? AND channel=? AND bank=? AND open_table=? AND match_key=? AND inserted_at=? LIMIT 1",
+          [(
+            int(user_id), ch, BANK_LABEL, bt, r.get("match_key", ""), r.get("inserted_at")
+          ) for r in removed_old_bank]
+        )
+        conn.executemany(
+          f"DELETE FROM {bt} WHERE user_id=? AND id=?",
+          [(int(user_id), int(r["_open_id"])) for r in removed_old_bank]
+        )
+
       # ---- Reconciled (matched) inserts ----
       rp_rows, rb_rows = [], []
-      for pi, bi in matched_pairs:
-        p, b = portal_recs[pi], bank_recs[bi]
+      for p, b in matched_pairs:
         txn_date = _norm_date(p)
         rp_rows.append((
           int(user_id), int(run_id), ch, BANK_LABEL, str(p.get("match_key", "")),
@@ -5195,8 +5406,6 @@ def reconcile():
       # ---- Unreconciled portal ----
       unmatched_portal_idx = [i for i, m in enumerate(matched_portal_mask) if not m]
       unmatched_bank_idx = [i for i, m in enumerate(matched_bank_mask) if not m]
-      unrecon_portal = new_portal.iloc[unmatched_portal_idx].copy() if unmatched_portal_idx else new_portal.iloc[0:0].copy()
-      unrecon_bank = new_bank.iloc[unmatched_bank_idx].copy() if unmatched_bank_idx else new_bank.iloc[0:0].copy()
 
       op_open, op_glob = [], []
       for i in unmatched_portal_idx:
@@ -5207,7 +5416,7 @@ def reconcile():
           int(user_id), int(run_id), str(r.get("match_key", "")),
           "", "", str(r.get("card_norm", "")), "", "",
           float(r.get("amount_norm", 0) or 0), str(r.get("source_file", "")),
-          BANK_LABEL, raw_json_str, now_ts
+          BANK_LABEL, raw_json_str, txn_date, now_ts
         ))
         op_glob.append((
           int(user_id), ch, BANK_LABEL, pt, int(run_id), str(r.get("match_key", "")),
@@ -5219,8 +5428,9 @@ def reconcile():
         conn.executemany(
           f"""INSERT INTO {pt}(
             user_id, run_id, match_key, mid, tid,
-            card_raw, card_first4, card_last4, amount, source_file, raw_cols, raw_json, inserted_at
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", op_open
+            card_raw, card_first4, card_last4, amount, source_file, raw_cols,
+            raw_json, transaction_date, inserted_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", op_open
         )
         conn.executemany(
           """INSERT INTO unreconciled_portal(
@@ -5239,7 +5449,7 @@ def reconcile():
           int(user_id), int(run_id), str(r.get("match_key", "")),
           "", "", str(r.get("card_norm", "")), "", "",
           float(r.get("amount_norm", 0) or 0), str(r.get("source_file", "")),
-          BANK_LABEL, raw_json_str, now_ts
+          BANK_LABEL, raw_json_str, txn_date, now_ts
         ))
         ob_glob.append((
           int(user_id), ch, BANK_LABEL, bt, int(run_id), str(r.get("match_key", "")),
@@ -5251,8 +5461,9 @@ def reconcile():
         conn.executemany(
           f"""INSERT INTO {bt}(
             user_id, run_id, match_key, merchantid, tid,
-            card_masked, card_first4, card_last4, amount, source_file, raw_cols, raw_json, inserted_at
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", ob_open
+            card_masked, card_first4, card_last4, amount, source_file, raw_cols,
+            raw_json, transaction_date, inserted_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", ob_open
         )
         conn.executemany(
           """INSERT INTO unreconciled_bank(
@@ -5261,12 +5472,25 @@ def reconcile():
           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", ob_glob
         )
 
+      current_open_portal = int(conn.execute(
+        f"SELECT COUNT(*) AS c FROM {pt} WHERE user_id=?", (int(user_id),)
+      ).fetchone()["c"] or 0)
+      current_open_bank = int(conn.execute(
+        f"SELECT COUNT(*) AS c FROM {bt} WHERE user_id=?", (int(user_id),)
+      ).fetchone()["c"] or 0)
+
       stats = {
         "new_portal": len(new_portal),
         "new_bank": len(new_bank),
         "matched": len(matched_pairs),
-        "unreconciled_portal": len(unrecon_portal),
-        "unreconciled_bank": len(unrecon_bank),
+        "matched_previous_portal": len(matched_old_portal),
+        "matched_previous_bank": len(matched_old_bank),
+        "repeated_portal_rows_ignored": repeated_portal_rows,
+        "repeated_bank_rows_ignored": repeated_bank_rows,
+        "historical_portal_duplicates_removed": len(repeated_old_portal),
+        "historical_bank_duplicates_removed": len(repeated_old_bank),
+        "unreconciled_portal": current_open_portal,
+        "unreconciled_bank": current_open_bank,
       }
       conn.execute(
         "UPDATE recon_runs SET finished_at=?, stats_json=? WHERE id=? AND user_id=?",
@@ -5274,17 +5498,15 @@ def reconcile():
       )
       conn.commit()
 
-      # Export unreconciled raw rows to Excel (all original columns)
-      with pd.ExcelWriter(str(out_path), engine="openpyxl") as writer:
-        sheets_written = False
-        if not unrecon_portal.empty:
-          unrecon_portal.to_excel(writer, sheet_name="Portal Not in Bank", index=False)
-          sheets_written = True
-        if not unrecon_bank.empty:
-          unrecon_bank.to_excel(writer, sheet_name="Bank Not in Portal", index=False)
-          sheets_written = True
-        if not sheets_written:
-          pd.DataFrame({"Message": ["All transactions reconciled successfully!"]}).to_excel(writer, sheet_name="Info", index=False)
+      # Export the complete current open balance, including still-open rows from
+      # earlier runs and excluding earlier rows matched during this run.
+      export_unreconciled(
+        conn, str(out_path), user_id=user_id,
+        open_portal_table=pt, open_bank_table=bt,
+        channel=ch, bank=BANK_LABEL,
+        portal_sheet_name="Portal Not in Bank",
+        bank_sheet_name="Bank Not in Portal",
+      )
 
     except Exception as _seylan_err:
       conn.rollback()
@@ -5294,7 +5516,7 @@ def reconcile():
 
     db.set_meta(db.last_run_key(ch, bk), datetime.now().strftime("%Y-%m-%d %H:%M:%S"), user_id=user_id)
 
-    if stats.get("new_portal", 0) == 0:
+    if stats.get("new_portal", 0) == 0 and stats.get("matched", 0) == 0:
       return redirect(url_for(
         "home",
         msg=f"WARNING: No Seylan/Google portal rows found. Check the portal Gateway column. Bank={stats.get('new_bank', 0)} rows loaded."
@@ -5651,6 +5873,47 @@ def undo_last():
   ch, bk = _get_current_mode()
 
   metric = _get_current_metric()
+
+  # Seylan Test uses the display bank "Seylan - Total" in global dashboard
+  # tables, so it needs a mode-specific restore/sync after undo.
+  if metric == "gmv" and ch == "ipg" and bk == "seylan_test":
+    conn = db.connect()
+    try:
+      row = conn.execute(
+        "SELECT id FROM recon_runs "
+        "WHERE user_id=? AND channel=? AND bank=? AND undone_at IS NULL "
+        "ORDER BY id DESC LIMIT 1",
+        (int(user_id), ch, bk)
+      ).fetchone()
+      if not row:
+        return redirect(url_for("home", msg="Nothing to undo."))
+
+      run_id = int(row["id"])
+      result = _undo_run(
+        conn, user_id=user_id, run_id=run_id, restore_matched_rows=True
+      )
+      pt, bt = db.ensure_mode_tables(conn, ch, bk)
+      counts = _sync_seylan_test_unreconciled(conn, user_id, pt, bt)
+      conn.commit()
+
+      export_unreconciled(
+        conn, str(output_xlsx_path(user_id, ch, bk)), user_id=user_id,
+        open_portal_table=pt, open_bank_table=bt,
+        channel=ch, bank=SEYLAN_TEST_DISPLAY_NAME,
+        portal_sheet_name="Portal Not in Bank",
+        bank_sheet_name="Bank Not in Portal",
+      )
+    finally:
+      conn.close()
+
+    return redirect(url_for(
+      "home",
+      msg=(
+        f"{result.get('msg') or f'Undid Seylan Test run {run_id}.'} "
+        f"Current open portal: {counts['open_portal']}; "
+        f"current open bank: {counts['open_bank']}."
+      )
+    ))
 
   # ✅ GMV undo-last (Seylan JustPay carry-forward)
   if metric == "gmv" and ch == "ipg" and bk == "seylan_justpay":
@@ -7548,15 +7811,11 @@ REPORT_BANK_LABELS = {
   "hnb": "HNB (Daily)",
   "hnb_monthly": "HNB (Monthly)",
   "hnb_ipg_gmv": "HNB",  # Combined mode - gateway type shown in data
+  "seylan_test": "Seylan Test",
   "commercial": "Commercial Bank",
   "ntb": "NTB",
   "seylan_justpay": "Seylan • JustPay",
-  "seylan_mpgs_288": "Seylan MPGS 288",
-  "seylan_mpgs_250": "Seylan MPGS 250",
-  "seylan_mpgs_251": "Seylan MPGS 251",
-  "seylan_mpgs_313": "Seylan MPGS 313",
-  "seylan_mpgs_326": "Seylan MPGS 326",
-  "sampath": "Sampath",
+  "sampath": "Sampath Paycrop - Lanka QR",
   "hnb_usd_usd": "HNB USD-USD",
   "seylan_mpgs_revenue": "Seylan",
   "hnb_revenue": "HNB",
@@ -7648,7 +7907,7 @@ def report():
           parts.append("(`type`='gmv' OR `type` IS NULL OR `type`='')")
           parts.append("revenue IS NOT NULL")
       elif bank_filter == "seylan_test":
-        parts.append("bank='Seylan - Total'")
+        parts.append(_seylan_test_bank_sql())
         if not channel_filter:
           parts.append("channel='ipg'")
       else:

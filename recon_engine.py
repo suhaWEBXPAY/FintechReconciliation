@@ -120,9 +120,9 @@ def _find_and_clean_header(path_or_file, engine="openpyxl") -> pd.DataFrame:
     "discount", "revenue", "payment"
   ]
 
-  # Read first 20 rows without assuming header
+  # Read enough rows to handle exports with long blank/title sections.
   try:
-    df_preview = pd.read_excel(path_or_file, engine=engine, header=None, nrows=20)
+    df_preview = pd.read_excel(path_or_file, engine=engine, header=None, nrows=100)
   except Exception:
     # If preview fails, fall back to default reading
     return pd.read_excel(path_or_file, engine=engine)
@@ -131,7 +131,7 @@ def _find_and_clean_header(path_or_file, engine="openpyxl") -> pd.DataFrame:
   header_row_idx = None
   max_keyword_matches = 0
 
-  for idx in range(min(15, len(df_preview))):
+  for idx in range(min(100, len(df_preview))):
     row = df_preview.iloc[idx]
 
     # Skip completely empty rows
@@ -4616,8 +4616,8 @@ def read_excel_any(path_or_file) -> pd.DataFrame:
     if df is None or df.empty:
       return df
 
-    # Read first 20 rows for header detection
-    df_preview = df.head(20).copy()
+    # Scan enough rows to handle exports with long blank/title sections.
+    df_preview = df.head(100).copy()
     df_preview = df_preview.reset_index(drop=True)
 
     # Common column keywords to identify header row
@@ -4637,7 +4637,7 @@ def read_excel_any(path_or_file) -> pd.DataFrame:
     header_row_idx = None
     max_keyword_matches = 0
 
-    for idx in range(min(15, len(df_preview))):
+    for idx in range(min(100, len(df_preview))):
       row = df_preview.iloc[idx]
 
       # Skip completely empty rows
@@ -4701,6 +4701,27 @@ def read_excel_any(path_or_file) -> pd.DataFrame:
     except Exception:
       return None
 
+  def _try_tolerant_xls():
+    """Read a recoverable legacy XLS whose OLE container fails xlrd's strict check."""
+    book = None
+    try:
+      import xlrd
+
+      # Some portal exports contain duplicated OLE allocation entries. Excel can
+      # open them, but xlrd's default strict validation raises CompDocError before
+      # pandas ever gets a chance to inspect or locate the heading row.
+      book = xlrd.open_workbook(p, ignore_workbook_corruption=True)
+      df = pd.read_excel(book, header=None)
+      return _apply_header_detection_to_df(df)
+    except Exception:
+      return None
+    finally:
+      if book is not None:
+        try:
+          book.release_resources()
+        except Exception:
+          pass
+
   # CSV explicit
   if ext == ".csv":
     df = _try_csv()
@@ -4728,7 +4749,13 @@ def read_excel_any(path_or_file) -> pd.DataFrame:
 
   # XLS (Excel 97-2003)
   if ext == ".xls":
-    # Try xlrd first (native .xls support)
+    # Use xlrd's tolerant mode first. It behaves normally for healthy workbooks
+    # and also accepts portal exports with recoverable OLE allocation issues.
+    dft = _try_tolerant_xls()
+    if dft is not None:
+      return dft
+
+    # Keep the standard xlrd path as a fallback so its error can be reported.
     try:
       return _find_and_clean_header(path_or_file, engine="xlrd")
     except Exception as xlrd_err:
@@ -5414,6 +5441,8 @@ def export_unreconciled(
   open_bank_table: str = "open_bank",
   channel: str = "",
   bank: str = "",
+  portal_sheet_name: str = "Unreconciled_Portal",
+  bank_sheet_name: str = "Unreconciled_Bank",
 ):
   """Export unreconciled rows.
 
@@ -5469,6 +5498,13 @@ def export_unreconciled(
           payload = {}
       payload = dict(payload)
 
+      # Some older/custom flows did not populate raw_cols. Include every key in
+      # raw_json so their current open balance still exports with all columns.
+      for c in payload.keys():
+        if c not in seen:
+          seen.add(c)
+          col_order.append(c)
+
       # ✅ FIXED INDENTATION (was causing syntax error)
       fixed = {}
       for k, v in payload.items():
@@ -5513,11 +5549,11 @@ def export_unreconciled(
         ws.cell(row=r, column=c).fill = fill
 
   with pd.ExcelWriter(out_path, engine="openpyxl") as writer:
-    portal_df.to_excel(writer, index=False, sheet_name="Unreconciled_Portal")
-    bank_df.to_excel(writer, index=False, sheet_name="Unreconciled_Bank")
+    portal_df.to_excel(writer, index=False, sheet_name=portal_sheet_name)
+    bank_df.to_excel(writer, index=False, sheet_name=bank_sheet_name)
 
     wb = writer.book
-    for sheet_name, df in [("Unreconciled_Portal", portal_df), ("Unreconciled_Bank", bank_df)]:
+    for sheet_name, df in [(portal_sheet_name, portal_df), (bank_sheet_name, bank_df)]:
       ws = wb[sheet_name]
       if df.empty:
         continue
