@@ -87,6 +87,30 @@ def _translate_sql(sql: str) -> str:
   s = s.replace("?", "%s")
   return s
 
+def _mysql_param(value: Any) -> Any:
+  """Convert pandas/NumPy missing values and scalars for mysql-connector."""
+  if pd.api.types.is_scalar(value):
+    try:
+      if pd.isna(value):
+        return None
+    except (TypeError, ValueError):
+      pass
+
+  # mysql-connector does not consistently accept NumPy scalar types.
+  if hasattr(value, "item"):
+    try:
+      return value.item()
+    except (TypeError, ValueError):
+      pass
+  return value
+
+def _mysql_params(params: Any) -> Any:
+  if params is None:
+    return ()
+  if isinstance(params, dict):
+    return {key: _mysql_param(value) for key, value in params.items()}
+  return tuple(_mysql_param(value) for value in params)
+
 class CursorResult:
   def __init__(self, cursor):
     self._cursor = cursor
@@ -128,11 +152,11 @@ class MySQLConn:
 
   def execute(self, sql: str, params: Any = None):
     cur = self._conn.cursor(dictionary=True)
-    cur.execute(_translate_sql(sql), params or ())
+    cur.execute(_translate_sql(sql), _mysql_params(params))
     return CursorResult(cur)
 
   def executemany(self, sql: str, seq: Iterable[tuple], chunk_size: int = 500):
-    rows = list(seq)
+    rows = [_mysql_params(row) for row in seq]
     if not rows:
       cur = self._conn.cursor(dictionary=True)
       return CursorResult(cur)

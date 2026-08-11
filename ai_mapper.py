@@ -5,7 +5,6 @@ from typing import Any, Dict, List, Optional
 
 def _has_openai_key() -> bool:
     key = os.getenv("OPENAI_API_KEY")
-    print("DEBUG _has_openai_key:", bool(key))
     return bool(key)
 
 
@@ -22,7 +21,8 @@ def infer_column_mapping(
     Returns a dict like:
         {"mid": "Merchant Id", "tid": "Terminal", "card": "Pan", "amount": "Gross"}
 
-    If OPENAI_API_KEY is not set (or OpenAI import fails), returns {} (caller should fallback).
+    If AI mapping is unavailable for any reason, returns {} so the caller can
+    fall back to the normal deterministic column names.
     """
 
     if not _has_openai_key():
@@ -76,24 +76,34 @@ def infer_column_mapping(
         },
     }
 
-    resp = client.responses.create(
-        model=model,
-        input=[
-            {"role": "system", "content": system},
-            {
-                "role": "user",
-                "content": "JSON mapping task. Input follows as JSON:\n" + json.dumps(user, ensure_ascii=False, default=str),
+    try:
+        resp = client.responses.create(
+            model=model,
+            input=[
+                {"role": "system", "content": system},
+                {
+                    "role": "user",
+                    "content": "JSON mapping task. Input follows as JSON:\n" + json.dumps(user, ensure_ascii=False, default=str),
+                },
+            ],
+            text={
+                "format": {
+                    "type": "json_schema",
+                    "name": "reconciliation_mapping",
+                    "strict": True,
+                    "schema": schema,
+                }
             },
-        ],
-        text={
-            "format": {
-                "type": "json_schema",
-                "name": "reconciliation_mapping",
-                "strict": True,
-                "schema": schema,
-            }
-        },
-    )
+        )
+    except Exception as exc:
+        # Reconciliation must not depend on the optional AI mapper.  Avoid
+        # logging exception details because authentication errors may contain
+        # part of the configured API key.
+        print(
+            f"AI column mapping unavailable ({type(exc).__name__}); "
+            "using normal column mapping."
+        )
+        return {}
 
     raw = getattr(resp, "output_text", None) or ""
     try:
