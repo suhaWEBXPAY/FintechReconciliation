@@ -322,11 +322,23 @@ def _gateway_to_mpgs_bank(gateway: str, merchant: str = "") -> list:
 SEYLAN_TEST_DISPLAY_NAME = "Seylan - Total"
 SEYLAN_TEST_LEGACY_BANK_LABEL = "Seylan - Total"
 SEYLAN_TEST_BANK_LABELS = (SEYLAN_TEST_DISPLAY_NAME, SEYLAN_TEST_LEGACY_BANK_LABEL)
+SEYLAN_UI_NAME = "Seylan"
+SAMPATH_DISPLAY_NAME = "Sampath Paycrop - Lanka QR"
 
 
 def _seylan_test_bank_sql(column_name: str = "bank") -> str:
   quoted = ", ".join("'" + str(v).replace("'", "''") + "'" for v in SEYLAN_TEST_BANK_LABELS)
   return f"{column_name} IN ({quoted})"
+
+
+def _dashboard_bank_name(value: str) -> str:
+  """Return the consistent user-facing name for stored/internal bank labels."""
+  bank = str(value or "")
+  if bank.lower() in {label.lower() for label in SEYLAN_TEST_BANK_LABELS} | {"seylan_test", "seylan test"}:
+    return SEYLAN_UI_NAME
+  if bank.lower() == "sampath":
+    return SAMPATH_DISPLAY_NAME
+  return bank
 
 
 def _match_seylan_test_records(portal_records: list, bank_records: list):
@@ -1107,11 +1119,11 @@ def dashboard():
     "hnb": "HNB",
     # IPG GMV
     "hnb_ipg_gmv": "HNB",  # Auto-splits into SLT/LKR/USD
-    "seylan_test": "Seylan Test",
+    "seylan_test": SEYLAN_UI_NAME,
     "commercial": "Commercial Bank",
     "ntb": "NTB",
     "seylan_justpay": "Seylan • JustPay",
-    "sampath": "Sampath Paycrop - Lanka QR",
+    "sampath": SAMPATH_DISPLAY_NAME,
     # IPG Revenue
     "hnb_usd_usd": "HNB USD-USD",
     "commercial_revenue": "Commercial Bank Revenue",
@@ -1384,6 +1396,10 @@ def dashboard():
     def normalize_bank_for_grouping(row, gateway):
       """Normalize bank field for grouping - combine Seylan Bank LKR variants"""
       bank = row.get("bank", "")
+      if str(bank).lower() in {label.lower() for label in SEYLAN_TEST_BANK_LABELS} | {"seylan_test"}:
+        return SEYLAN_UI_NAME
+      if str(bank).lower() == "sampath":
+        return SAMPATH_DISPLAY_NAME
       # If gateway is "Seylan Bank - LKR", normalize all Seylan MPGS banks to combine them
       if gateway == "Seylan Bank - LKR" and bank in ["seylan_mpgs_288", "seylan_mpgs_250", "seylan_mpgs_251", "seylan_mpgs_313", "seylan_mpgs_326"]:
         return "seylan_bank_lkr"  # Normalized bank for grouping
@@ -1391,6 +1407,9 @@ def dashboard():
 
     def extract_gateway(row):
       bank = row.get("bank", "")
+      display_bank = _dashboard_bank_name(bank)
+      if display_bank != bank:
+        return display_bank
       if bank not in ["seylan_mpgs_288", "seylan_mpgs_250", "seylan_mpgs_251", "seylan_mpgs_313", "seylan_mpgs_326"]:
         return bank
 
@@ -1624,7 +1643,7 @@ def dashboard():
 
       for row in age_rows:
         channel = row["channel"] or "unknown"
-        bank = row["bank"] or "unknown"
+        bank = _dashboard_bank_name(row["bank"] or "unknown")
         txn_date = row["transaction_date"]
         amount = float(row["amount"] or 0)
 
@@ -2813,7 +2832,7 @@ def reset():
       conn.close()
 
     db.set_meta(db.last_run_key(ch, bk), "", user_id=user_id)
-    return redirect(url_for("home", msg="Cleared Seylan Test data."))
+    return redirect(url_for("home", msg="Cleared Seylan data."))
 
   # =========================================================
   # ✅ DEFAULT DB RESET
@@ -5510,7 +5529,7 @@ def reconcile():
 
     except Exception as _seylan_err:
       conn.rollback()
-      return _reconciliation_error_response(_seylan_err, label="Seylan Test reconciliation")
+      return _reconciliation_error_response(_seylan_err, label="Seylan reconciliation")
     finally:
       conn.close()
 
@@ -5524,7 +5543,7 @@ def reconcile():
 
     return redirect(url_for(
       "home",
-      msg=f"Seylan Test reconciliation complete. Portal={stats.get('new_portal', 0)} Bank={stats.get('new_bank', 0)} Matched={stats.get('matched', 0)} Unreconciled Portal={stats.get('unreconciled_portal', 0)} Unreconciled Bank={stats.get('unreconciled_bank', 0)}"
+      msg=f"Seylan reconciliation complete. Portal={stats.get('new_portal', 0)} Bank={stats.get('new_bank', 0)} Matched={stats.get('matched', 0)} Unreconciled Portal={stats.get('unreconciled_portal', 0)} Unreconciled Bank={stats.get('unreconciled_bank', 0)}"
     ))
 
   # -----------------------------
@@ -5909,7 +5928,7 @@ def undo_last():
     return redirect(url_for(
       "home",
       msg=(
-        f"{result.get('msg') or f'Undid Seylan Test run {run_id}.'} "
+        f"{result.get('msg') or f'Undid Seylan run {run_id}.'} "
         f"Current open portal: {counts['open_portal']}; "
         f"current open bank: {counts['open_bank']}."
       )
@@ -7479,7 +7498,7 @@ def download():
   if metric == "gmv" and ch == "ipg" and bk == "seylan_test":
     out_path = output_xlsx_path(user_id, ch, bk)
     if not out_path.exists():
-      return redirect(url_for("home", msg="No output yet. Please run Seylan Test reconciliation first."))
+      return redirect(url_for("home", msg="No output yet. Please run Seylan reconciliation first."))
     return send_file(out_path, as_attachment=True, download_name=f"unreconciled_{ch}_{bk}.xlsx")
 
   out_path = output_xlsx_path(user_id, ch, bk)
@@ -7811,11 +7830,11 @@ REPORT_BANK_LABELS = {
   "hnb": "HNB (Daily)",
   "hnb_monthly": "HNB (Monthly)",
   "hnb_ipg_gmv": "HNB",  # Combined mode - gateway type shown in data
-  "seylan_test": "Seylan Test",
+  "seylan_test": SEYLAN_UI_NAME,
   "commercial": "Commercial Bank",
   "ntb": "NTB",
   "seylan_justpay": "Seylan • JustPay",
-  "sampath": "Sampath Paycrop - Lanka QR",
+  "sampath": SAMPATH_DISPLAY_NAME,
   "hnb_usd_usd": "HNB USD-USD",
   "seylan_mpgs_revenue": "Seylan",
   "hnb_revenue": "HNB",
